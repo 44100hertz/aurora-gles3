@@ -127,6 +127,8 @@ constexpr GLenum kGL_ARRAY_BUFFER = 0x8892;
 constexpr GLenum kGL_ELEMENT_ARRAY_BUFFER = 0x8893;
 constexpr GLenum kGL_STREAM_DRAW = 0x88E0;
 constexpr GLbitfield kGL_MAP_WRITE_BIT = 0x0002;
+constexpr GLbitfield kGL_MAP_PERSISTENT_BIT = 0x0040;
+constexpr GLbitfield kGL_MAP_COHERENT_BIT = 0x0080;
 constexpr GLbitfield kGL_MAP_UNSYNCHRONIZED_BIT = 0x0020;
 constexpr GLenum kGL_VERTEX_SHADER = 0x8B31;
 constexpr GLenum kGL_FRAGMENT_SHADER = 0x8B30;
@@ -171,6 +173,7 @@ struct GLProcs {
   void (*DeleteBuffers)(GLsizei, const GLuint*) = nullptr;
   void (*BindBuffer)(GLenum, GLuint) = nullptr;
   void (*BufferData)(GLenum, GLsizeiptr, const void*, GLenum) = nullptr;
+  void (*BufferStorageEXT)(GLenum, GLsizeiptr, const void*, GLbitfield) = nullptr;
   void (*BufferSubData)(GLenum, GLintptr, GLsizeiptr, const void*) = nullptr;
   void* (*MapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield) = nullptr;
   GLboolean (*UnmapBuffer)(GLenum) = nullptr;
@@ -309,6 +312,10 @@ struct DirectState {
   std::array<GLuint, 3> vbos{};
   std::array<GLuint, 3> ibos{};
   std::array<GLsync, 3> ringFences{};
+  std::array<uint8_t*, 3> ringVboPtr{}, ringIboPtr{};
+  bool persistent = false;
+  bool frameReady = false;
+  std::array<bool, 3> ringUnsafe{};
   std::array<size_t, 3> ringVboCapacity{};
   std::array<size_t, 3> ringIboCapacity{};
   uint32_t ringIdx = 0;
@@ -345,9 +352,15 @@ struct DirectState {
   double accGameMs = 0.0;
   double accBeginMs = 0.0;
   double accDrawMs = 0.0;
+  double accUnpMs = 0.0;
+  double accShdMs = 0.0;
+  double accMapMs = 0.0;
+  double accGlDrwMs = 0.0;
   double accCopyMs = 0.0;
   double accBlitMs = 0.0;
   double accSwapMs = 0.0;
+  uint64_t accVtxCount = 0;
+  uint64_t accVboBytes = 0;
   uint32_t accProgMiss = 0;
   uint32_t accTexMiss = 0;
   uint32_t accTexEvict = 0;
@@ -553,8 +566,7 @@ inline float read_f32(const uint8_t* p, bool le) noexcept {
   return f;
 }
 
-inline float read_comp(const uint8_t* p, GXCompType type, uint8_t frac, bool le) noexcept {
-  const float scale = (type == GX_F32) ? 1.0f : (1.0f / static_cast<float>(1u << frac));
+inline float read_comp(const uint8_t* p, GXCompType type, float scale, bool le) noexcept {
   switch (type) {
   case GX_U8:
     return static_cast<float>(p[0]) * scale;
@@ -1136,10 +1148,15 @@ bool initialize(SDL_Window* window) noexcept {
   }
 
   auto& g = g_st.gl;
-  Log.info("Direct GX->GLES 3.2 active: {} / {} / {}",
+  const char* exts = reinterpret_cast<const char*>(g.GetString(0x1F03 /* GL_EXTENSIONS */));
+  g.BufferStorageEXT = reinterpret_cast<decltype(g.BufferStorageEXT)>(SDL_GL_GetProcAddress("glBufferStorageEXT"));
+  const bool hasBufStorage = exts && std::strstr(exts, "GL_EXT_buffer_storage") != nullptr;
+  Log.info("Direct GX->GLES 3.2 active: {} / {} / {} (bufStorage={} fence={} invFB={})",
            reinterpret_cast<const char*>(g.GetString(kGL_VENDOR)),
            reinterpret_cast<const char*>(g.GetString(kGL_RENDERER)),
-           reinterpret_cast<const char*>(g.GetString(kGL_VERSION)));
+           reinterpret_cast<const char*>(g.GetString(kGL_VERSION)),
+           hasBufStorage ? 1 : 0, (g.FenceSync && g.ClientWaitSync && g.DeleteSync) ? 1 : 0,
+           g.InvalidateFramebuffer ? 1 : 0);
 
   int w = 960, h = 544;
   SDL_GetWindowSizeInPixels(window, &w, &h);
@@ -1154,11 +1171,36 @@ bool initialize(SDL_Window* window) noexcept {
   g.BindVertexArray(g_st.vao);
   g.GenBuffers(static_cast<GLsizei>(g_st.vbos.size()), g_st.vbos.data());
   g.GenBuffers(static_cast<GLsizei>(g_st.ibos.size()), g_st.ibos.data());
+  g_st.persistent = hasBufStorage && g.BufferStorageEXT && g.FenceSync && g.ClientWaitSync && g.DeleteSync;
+  constexpr GLbitfield storageFlags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT | kGL_MAP_COHERENT_BIT;
   for (size_t i = 0; i < g_st.vbos.size(); ++i) {
     g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
-    g.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.vboCapacity), nullptr, kGL_STREAM_DRAW);
+    if (g_st.persistent) {
+      g.BufferStorageEXT(kGL_ARRAY_BUFFER, g_st.vboCapacity, nullptr, storageFlags);
+      g_st.ringVboPtr[i] = static_cast<uint8_t*>(g.MapBufferRange(kGL_ARRAY_BUFFER, 0, g_st.vboCapacity, storageFlags));
+    } else g.BufferData(kGL_ARRAY_BUFFER, g_st.vboCapacity, nullptr, kGL_STREAM_DRAW);
     g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
-    g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
+    if (g_st.persistent) {
+      g.BufferStorageEXT(kGL_ELEMENT_ARRAY_BUFFER, g_st.iboCapacity, nullptr, storageFlags);
+      g_st.ringIboPtr[i] = static_cast<uint8_t*>(g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, 0, g_st.iboCapacity, storageFlags));
+    } else g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, g_st.iboCapacity, nullptr, kGL_STREAM_DRAW);
+    g_st.ringVboCapacity[i] = g_st.vboCapacity;
+    g_st.ringIboCapacity[i] = g_st.iboCapacity;
+  }
+  // Immutable buffers cannot be orphaned; fall back to mutable storage if mapping failed.
+  if (g_st.persistent && (std::find(g_st.ringVboPtr.begin(), g_st.ringVboPtr.end(), nullptr) != g_st.ringVboPtr.end() ||
+                          std::find(g_st.ringIboPtr.begin(), g_st.ringIboPtr.end(), nullptr) != g_st.ringIboPtr.end())) {
+    for (size_t i = 0; i < g_st.vbos.size(); ++i) {
+      g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
+      if (g_st.ringVboPtr[i]) g.UnmapBuffer(kGL_ARRAY_BUFFER);
+      g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
+      if (g_st.ringIboPtr[i]) g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+    }
+    g.DeleteBuffers(3, g_st.vbos.data()); g.DeleteBuffers(3, g_st.ibos.data());
+    g.GenBuffers(3, g_st.vbos.data()); g.GenBuffers(3, g_st.ibos.data());
+    g_st.ringVboPtr.fill(nullptr); g_st.ringIboPtr.fill(nullptr);
+    g_st.ringVboCapacity.fill(0); g_st.ringIboCapacity.fill(0);
+    g_st.persistent = false;
   }
 
   // 1x1 white fallback texture
@@ -1196,6 +1238,15 @@ void shutdown() noexcept {
   destroy_fbo(g_st.offscreen);
   destroy_fbo(g_st.efb);
   if (g_st.whiteTex) g.DeleteTextures(1, &g_st.whiteTex);
+  if (g_st.persistent) {
+    g.BindVertexArray(g_st.vao);
+    for (size_t i = 0; i < g_st.vbos.size(); ++i) {
+      g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
+      if (g_st.ringVboPtr[i]) g.UnmapBuffer(kGL_ARRAY_BUFFER);
+      g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
+      if (g_st.ringIboPtr[i]) g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+    }
+  }
   if (g_st.ibos[0]) g.DeleteBuffers(static_cast<GLsizei>(g_st.ibos.size()), g_st.ibos.data());
   if (g_st.vbos[0]) g.DeleteBuffers(static_cast<GLsizei>(g_st.vbos.size()), g_st.vbos.data());
   if (g_st.vao) g.DeleteVertexArrays(1, &g_st.vao);
@@ -1232,6 +1283,8 @@ void begin_frame() noexcept {
     resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
   }
   g_st.ringIdx = (g_st.ringIdx + 1u) % static_cast<uint32_t>(g_st.vbos.size());
+  g_st.frameReady = false;
+  if (g_st.persistent && g_st.ringUnsafe[g_st.ringIdx]) return;
   g_st.vboOffset = 0;
   g_st.iboOffset = 0;
   // On a timeout or unsupported sync, orphan rather than overwrite in-flight data.
@@ -1240,20 +1293,34 @@ void begin_frame() noexcept {
   if (auto& fence = g_st.ringFences[g_st.ringIdx]; fence) {
     const GLenum result = gl.ClientWaitSync(fence, 0x00000001, 500000000ULL);
     reusable = result == 0x911A || result == 0x911C; // ALREADY_SIGNALED / CONDITION_SATISFIED
+    if (g_st.persistent && !reusable) {
+      // Never overwrite immutable storage still in use by the GPU.
+      while (!reusable && result != 0x911D) {
+        const GLenum waited = gl.ClientWaitSync(fence, 0x00000001, 500000000ULL);
+        if (waited == 0x911D) break;
+        reusable = waited == 0x911A || waited == 0x911C;
+      }
+      if (!reusable) {
+        gl.DeleteSync(fence); fence = nullptr;
+        g_st.ringUnsafe[g_st.ringIdx] = true;
+        return;
+      }
+    }
     gl.DeleteSync(fence);
     fence = nullptr;
   }
+  gl.BindVertexArray(g_st.vao);
   gl.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[g_st.ringIdx]);
-  if (!reusable || g_st.ringVboCapacity[g_st.ringIdx] < g_st.vboCapacity) {
+  if (!g_st.persistent && (!reusable || g_st.ringVboCapacity[g_st.ringIdx] < g_st.vboCapacity)) {
     gl.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.vboCapacity), nullptr, kGL_STREAM_DRAW);
     g_st.ringVboCapacity[g_st.ringIdx] = g_st.vboCapacity;
   }
-  gl.BindVertexArray(g_st.vao);
   gl.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[g_st.ringIdx]);
-  if (!reusable || g_st.ringIboCapacity[g_st.ringIdx] < g_st.iboCapacity) {
+  if (!g_st.persistent && (!reusable || g_st.ringIboCapacity[g_st.ringIdx] < g_st.iboCapacity)) {
     gl.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
     g_st.ringIboCapacity[g_st.ringIdx] = g_st.iboCapacity;
   }
+  g_st.frameReady = true;
   g_st.efbClearedThisFrame = false;
   auto& g = g_st.gl;
   g.BindFramebuffer(kGL_FRAMEBUFFER, g_st.efb.fbo);
@@ -1284,8 +1351,9 @@ void end_frame() noexcept {
   g.BindFramebuffer(kGL_FRAMEBUFFER, 0);
   const auto tSwap0 = std::chrono::steady_clock::now();
   SDL_GL_SwapWindow(g_st.window);
-  if (g.FenceSync && g.ClientWaitSync && g.DeleteSync) {
+  if (g_st.frameReady && g.FenceSync && g.ClientWaitSync && g.DeleteSync) {
     g_st.ringFences[g_st.ringIdx] = g.FenceSync(0x9117, 0); // SYNC_GPU_COMMANDS_COMPLETE
+    if (g_st.persistent && !g_st.ringFences[g_st.ringIdx]) g_st.ringUnsafe[g_st.ringIdx] = true;
   }
   const auto tSwap1 = std::chrono::steady_clock::now();
 
@@ -1313,17 +1381,22 @@ void end_frame() noexcept {
     const double secs = std::chrono::duration<double>(tSwap1 - g_st.fpsStart).count();
     if (secs >= 5.0) {
       const double fc = g_st.frameCount ? static_cast<double>(g_st.frameCount) : 1.0;
-      Log.info("GX-GLES FPS: {:.1f} ({}f/{:.1f}s {}x{}) draws/f={:.0f} ms[game={:.1f} beg={:.1f} drw={:.1f} "
-               "cpy={:.1f} blt={:.1f} swp={:.1f}] miss[p={} t={} inv={} ev={} ov={}] progs={} texs={}",
+      Log.info("GX-GLES FPS: {:.1f} ({}f/{:.1f}s {}x{}) draws/f={:.0f} vtx/f={:.0f} kb/f={:.0f} "
+               "ms[game={:.1f} beg={:.1f} drw={:.1f}(unp={:.1f} shd={:.1f} map={:.1f} gl={:.1f}) "
+               "cpy={:.1f} blt={:.1f} swp={:.1f}] miss[p={} t={} ov={}]",
                g_st.frameCount / secs, g_st.frameCount, secs, g_st.winWidth, g_st.winHeight,
-               g_st.drawCount / fc, g_st.accGameMs / fc, g_st.accBeginMs / fc, g_st.accDrawMs / fc,
+               g_st.drawCount / fc, g_st.accVtxCount / fc, (g_st.accVboBytes / 1024.0) / fc,
+               g_st.accGameMs / fc, g_st.accBeginMs / fc, g_st.accDrawMs / fc,
+               g_st.accUnpMs / fc, g_st.accShdMs / fc, g_st.accMapMs / fc, g_st.accGlDrwMs / fc,
                g_st.accCopyMs / fc, g_st.accBlitMs / fc, g_st.accSwapMs / fc,
-               g_st.accProgMiss, g_st.accTexMiss, g_st.accTexInv, g_st.accTexEvict, g_st.accVboOvfl,
-               g_st.programs.size(), g_st.textures.size());
+               g_st.accProgMiss, g_st.accTexMiss, g_st.accVboOvfl);
       std::fflush(nullptr);
       g_st.frameCount = 0;
       g_st.drawCount = 0;
-      g_st.accGameMs = g_st.accBeginMs = g_st.accDrawMs = g_st.accCopyMs = g_st.accBlitMs = g_st.accSwapMs = 0.0;
+      g_st.accVtxCount = 0;
+      g_st.accVboBytes = 0;
+      g_st.accGameMs = g_st.accBeginMs = g_st.accDrawMs = g_st.accUnpMs = g_st.accShdMs = g_st.accMapMs = g_st.accGlDrwMs =
+          g_st.accCopyMs = g_st.accBlitMs = g_st.accSwapMs = 0.0;
       g_st.accProgMiss = g_st.accTexMiss = g_st.accTexEvict = g_st.accTexInv = g_st.accVboOvfl = 0;
       g_st.fpsStart = tSwap1;
     }
@@ -1434,7 +1507,7 @@ void get_render_target_size(uint32_t& width, uint32_t& height) noexcept {
 
 void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes,
                const uint8_t* indices, uint32_t indexCount) noexcept {
-  if (!g_st.initialized || vtxCount == 0 || !vtxData || vtxBytes == 0 || (indices && indexCount == 0)) return;
+  if (!g_st.initialized || !g_st.frameReady || vtxCount == 0 || !vtxData || vtxBytes == 0 || (indices && indexCount == 0)) return;
   if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) return;
   const auto drawT0 = std::chrono::steady_clock::now();
   struct DrawTimer {
@@ -1486,146 +1559,136 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
   if (hasPnMtx) addOutput(::gx::vtx::Attribute::PositionMatrixIndex, 1, kGL_UNSIGNED_BYTE, kGL_FALSE);
   const size_t outStride = (cursor + 3u) & ~size_t(3u);
-  g_st.scratchVtx.resize(outStride * vtxCount);
-
-  // 2. Unpack GX vertex stream (in exact GX attribute order)
-  const uint8_t* ptr = vtxData;
-  const uint8_t* end = vtxData + vtxBytes;
-  for (uint16_t v = 0; v < vtxCount; ++v) {
-    uint8_t* dst = g_st.scratchVtx.data() + v * outStride;
-    for (int attrIdx = GX_VA_PNMTXIDX; attrIdx <= GX_VA_TEX7; ++attrIdx) {
-      const auto attr = static_cast<GXAttr>(attrIdx);
-      const auto desc = g_gxState.vtxDesc[attr];
-      if (desc == GX_NONE) continue;
-
-      if (attr == GX_VA_PNMTXIDX) {
-        if (ptr >= end) return;
-        const uint8_t idx = (*ptr++) / 3;
-        dst[outOff[static_cast<size_t>(::gx::vtx::Attribute::PositionMatrixIndex)]] = idx;
-        continue;
-      }
-      if (attr >= GX_VA_TEX0MTXIDX && attr <= GX_VA_TEX7MTXIDX) {
-        if (ptr >= end) return;
-        ptr++;
-        continue;
-      }
-
-      const uint8_t* src = nullptr;
-      bool le = false;
+  enum : uint8_t { PnMtx, SkipTexMtx, Pos, Nrm, Clr, Tex };
+  struct ActiveAttr {
+    uint8_t kind, desc, compType, comps, compBytes, directAdv, extraSkip;
+    bool le;
+    float scale;
+    const uint8_t* arrData;
+    uint32_t arrStride;
+    uint16_t outOffset;
+  };
+  // GX has up to nine matrix indices as well as twelve data attributes.
+  ActiveAttr activeAttrs[21]{};
+  size_t numActive = 0, inVertexStride = 0;
+  for (int ai = GX_VA_PNMTXIDX; ai <= GX_VA_TEX7; ++ai) {
+    const auto attr = static_cast<GXAttr>(ai);
+    const auto desc = g_gxState.vtxDesc[attr];
+    if (desc == GX_NONE) continue;
+    auto& a = activeAttrs[numActive++];
+    a.desc = static_cast<uint8_t>(desc);
+    if (attr == GX_VA_PNMTXIDX || (attr >= GX_VA_TEX0MTXIDX && attr <= GX_VA_TEX7MTXIDX)) {
+      a.kind = attr == GX_VA_PNMTXIDX ? PnMtx : SkipTexMtx;
+      a.directAdv = 1;
+      a.outOffset = static_cast<uint16_t>(outOff[static_cast<size_t>(::gx::vtx::Attribute::PositionMatrixIndex)]);
+    } else {
       const auto& af = vfmt.attrs[attr];
-      if (desc == GX_DIRECT) {
-        src = ptr;
-        le = false;
-        size_t adv = 0;
-        if (attr == GX_VA_POS) adv = posComps * comp_byte_size(af.type);
-        else if (attr == GX_VA_NRM) adv = (af.cnt == GX_NRM_XYZ ? 3 : 9) * comp_byte_size(af.type);
-        else if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) adv = color_byte_size(af.type);
-        else if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) adv = texComps[attr - GX_VA_TEX0] * comp_byte_size(af.type);
-        if (ptr + adv > end) return;
-        ptr += adv;
-      } else {
-        uint32_t idx = 0;
-        if (desc == GX_INDEX8) {
-          if (ptr + 1 > end) return;
-          idx = *ptr++;
-        } else {
-          if (ptr + 2 > end) return;
-          idx = read_u16(ptr, false);
-          ptr += 2;
-        }
-        if (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) {
-          const size_t extra = desc == GX_INDEX8 ? 2 : 4;
-          if (static_cast<size_t>(end - ptr) < extra) return;
-          ptr += extra;
-        }
-        const auto& arr = g_gxState.arrays[attr];
-        if (!arr.data) {
-          ::gx::vtx::Attribute outputAttr = ::gx::vtx::Attribute::Position;
-          size_t outputBytes = 0;
-          if (attr == GX_VA_POS) outputBytes = posComps * sizeof(float);
-          else if (attr == GX_VA_NRM) { outputAttr = ::gx::vtx::Attribute::Normal; outputBytes = 3 * sizeof(float); }
-          else if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
-            outputAttr = attr == GX_VA_CLR0 ? ::gx::vtx::Attribute::Color0 : ::gx::vtx::Attribute::Color1;
-            outputBytes = 4;
-          } else if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
-            const int t = attr - GX_VA_TEX0;
-            outputAttr = static_cast<::gx::vtx::Attribute>(static_cast<int>(::gx::vtx::Attribute::Tex0) + t);
-            outputBytes = texComps[t] * sizeof(float);
-          }
-          if (outputBytes) std::memset(dst + outOff[static_cast<size_t>(outputAttr)], 0, outputBytes);
-          continue;
-        }
-        const size_t elemOff = static_cast<size_t>(idx) * arr.stride;
-        src = static_cast<const uint8_t*>(arr.data) + elemOff;
-        le = arr.le;
-      }
-
-      if (attr == GX_VA_POS) {
-        const size_t cs = comp_byte_size(af.type);
-        float vals[3]{};
-        for (int c = 0; c < posComps; ++c) vals[c] = read_comp(src + c * cs, af.type, af.frac, le);
-        std::memcpy(dst + outOff[static_cast<size_t>(::gx::vtx::Attribute::Position)], vals, posComps * sizeof(float));
-      } else if (attr == GX_VA_NRM) {
-        const size_t cs = comp_byte_size(af.type);
-        const uint8_t nFrac = (af.type == GX_S8) ? 6 : (af.type == GX_S16 ? 14 : 0);
-        float vals[3]{};
-        for (int c = 0; c < 3; ++c) vals[c] = read_comp(src + c * cs, af.type, nFrac, le);
-        std::memcpy(dst + outOff[static_cast<size_t>(::gx::vtx::Attribute::Normal)], vals, 3 * sizeof(float));
+      const auto& arr = g_gxState.arrays[attr];
+      a.compType = static_cast<uint8_t>(af.type);
+      a.compBytes = static_cast<uint8_t>(comp_byte_size(af.type));
+      a.arrData = static_cast<const uint8_t*>(arr.data); a.arrStride = arr.stride;
+      a.le = desc != GX_DIRECT && arr.le;
+      uint8_t frac = af.frac;
+      ::gx::vtx::Attribute output = ::gx::vtx::Attribute::Position;
+      if (attr == GX_VA_POS) { a.kind = Pos; a.comps = posComps; }
+      else if (attr == GX_VA_NRM) {
+        a.kind = Nrm; a.comps = 3; output = ::gx::vtx::Attribute::Normal;
+        frac = af.type == GX_S8 ? 6 : (af.type == GX_S16 ? 14 : 0);
       } else if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
-        uint8_t rgba[4];
-        read_color_rgba8(src, af.type, le, rgba);
-        const auto ga = (attr == GX_VA_CLR0) ? ::gx::vtx::Attribute::Color0 : ::gx::vtx::Attribute::Color1;
-        std::memcpy(dst + outOff[static_cast<size_t>(ga)], rgba, 4);
-      } else if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
-        const int t = attr - GX_VA_TEX0;
-        const size_t cs = comp_byte_size(af.type);
-        float vals[2]{};
-        for (int c = 0; c < texComps[t]; ++c) vals[c] = read_comp(src + c * cs, af.type, af.frac, le);
-        std::memcpy(dst + outOff[static_cast<size_t>(::gx::vtx::Attribute::Tex0) + t], vals, texComps[t] * sizeof(float));
-      }
-    }
-  }
-
-  // 3. Build triangle index list
-  g_st.scratchIdx.clear();
-  if (indices) {
-    g_st.scratchIdx.resize(indexCount);
-    std::memcpy(g_st.scratchIdx.data(), indices, size_t(indexCount) * sizeof(uint16_t));
-    for (uint16_t idx : g_st.scratchIdx) {
-      if (idx >= vtxCount) return;
-    }
-  } else if (prim == GX_TRIANGLES) {
-    g_st.scratchIdx.resize(vtxCount);
-    for (uint16_t i = 0; i < vtxCount; ++i) g_st.scratchIdx[i] = i;
-  } else if (prim == GX_TRIANGLESTRIP) {
-    for (uint16_t i = 2; i < vtxCount; ++i) {
-      if ((i & 1) == 0) {
-        g_st.scratchIdx.push_back(i - 2);
-        g_st.scratchIdx.push_back(i - 1);
-        g_st.scratchIdx.push_back(i);
+        a.kind = Clr; a.comps = 4;
+        output = attr == GX_VA_CLR0 ? ::gx::vtx::Attribute::Color0 : ::gx::vtx::Attribute::Color1;
       } else {
-        g_st.scratchIdx.push_back(i - 1);
-        g_st.scratchIdx.push_back(i - 2);
-        g_st.scratchIdx.push_back(i);
+        a.kind = Tex; a.comps = texComps[attr - GX_VA_TEX0];
+        output = static_cast<::gx::vtx::Attribute>(static_cast<int>(::gx::vtx::Attribute::Tex0) + attr - GX_VA_TEX0);
+      }
+      a.outOffset = static_cast<uint16_t>(outOff[static_cast<size_t>(output)]);
+      a.scale = (a.kind == Clr || af.type == GX_F32) ? 1.0f : 1.0f / static_cast<float>(1u << frac);
+      if (desc == GX_DIRECT) {
+        a.directAdv = static_cast<uint8_t>(a.kind == Clr ? color_byte_size(af.type) :
+            (a.kind == Nrm && af.cnt != GX_NRM_XYZ ? 9 : a.comps) * a.compBytes);
+      } else {
+        a.extraSkip = (a.kind == Nrm && af.cnt == GX_NRM_NBT3) ? (desc == GX_INDEX8 ? 2 : 4) : 0;
+        a.directAdv = (desc == GX_INDEX8 ? 1 : 2) + a.extraSkip;
       }
     }
-  } else if (prim == GX_TRIANGLEFAN) {
-    for (uint16_t i = 2; i < vtxCount; ++i) {
-      g_st.scratchIdx.push_back(0);
-      g_st.scratchIdx.push_back(i - 1);
-      g_st.scratchIdx.push_back(i);
+    inVertexStride += a.directAdv;
+  }
+  if (inVertexStride * vtxCount > vtxBytes) return;
+  size_t drawIndexCount = indices ? indexCount : prim == GX_TRIANGLES ? vtxCount :
+      (prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN) ? (vtxCount >= 3 ? size_t(vtxCount - 2) * 3 : 0) :
+      prim == GX_QUADS ? size_t(vtxCount / 4) * 6 : 0;
+  if (!drawIndexCount) return;
+  if (indices) for (size_t i = 0; i < drawIndexCount; ++i) {
+    uint16_t idx; std::memcpy(&idx, indices + i * 2, 2);
+    if (idx >= vtxCount) return;
+  }
+  const size_t vBytes = outStride * vtxCount, iBytes = drawIndexCount * sizeof(uint16_t);
+  auto& g = g_st.gl;
+  // Recreate a slot on overflow: old GPU commands retain the deleted buffer's storage.
+  const auto reserve = [&](GLenum target, size_t bytes, size_t& offset, size_t& capacity,
+                           size_t& slotCapacity, GLuint& buffer, uint8_t*& mapped) -> bool {
+    if (offset + bytes <= slotCapacity && (!g_st.persistent || mapped)) return true;
+    ++g_st.accVboOvfl; ++g_st.frameVboOvfl;
+    capacity = std::max(capacity * 2, bytes);
+    offset = 0;
+    if (g_st.persistent) {
+      if (mapped) g.UnmapBuffer(target);
+      g.DeleteBuffers(1, &buffer); g.GenBuffers(1, &buffer); g.BindBuffer(target, buffer);
+      constexpr GLbitfield flags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT | kGL_MAP_COHERENT_BIT;
+      g.BufferStorageEXT(target, capacity, nullptr, flags);
+      mapped = static_cast<uint8_t*>(g.MapBufferRange(target, 0, capacity, flags));
+      slotCapacity = capacity;
+      return mapped != nullptr;
     }
-  } else if (prim == GX_QUADS) {
-    for (uint16_t i = 0; i + 3 < vtxCount; i += 4) {
-      g_st.scratchIdx.push_back(i + 0);
-      g_st.scratchIdx.push_back(i + 1);
-      g_st.scratchIdx.push_back(i + 2);
-      g_st.scratchIdx.push_back(i + 0);
-      g_st.scratchIdx.push_back(i + 2);
-      g_st.scratchIdx.push_back(i + 3);
+    g.BufferData(target, capacity, nullptr, kGL_STREAM_DRAW);
+    slotCapacity = capacity;
+    return true;
+  };
+  const auto slot = g_st.ringIdx;
+  if (!reserve(kGL_ARRAY_BUFFER, vBytes, g_st.vboOffset, g_st.vboCapacity, g_st.ringVboCapacity[slot], g_st.vbos[slot], g_st.ringVboPtr[slot]) ||
+      !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot])) return;
+  const size_t vOff = g_st.vboOffset, iOff = g_st.iboOffset;
+  if (!g_st.persistent) { g_st.scratchVtx.resize(vBytes); g_st.scratchIdx.resize(drawIndexCount); }
+  uint8_t* vertices = g_st.persistent ? g_st.ringVboPtr[slot] + vOff : g_st.scratchVtx.data();
+  uint16_t* outIdx = g_st.persistent ? reinterpret_cast<uint16_t*>(g_st.ringIboPtr[slot] + iOff) : g_st.scratchIdx.data();
+  const uint8_t* ptr = vtxData;
+  for (uint32_t v = 0; v < vtxCount; ++v) {
+    uint8_t* dst = vertices + v * outStride;
+    for (size_t n = 0; n < numActive; ++n) {
+      const auto& a = activeAttrs[n];
+      if (a.kind == PnMtx) { dst[a.outOffset] = *ptr++ / 3; continue; }
+      if (a.kind == SkipTexMtx) { ++ptr; continue; }
+      const uint8_t* src = ptr;
+      if (a.desc != GX_DIRECT) {
+        const uint32_t idx = a.desc == GX_INDEX8 ? *ptr : read_u16(ptr, false);
+        src = a.arrData ? a.arrData + size_t(idx) * a.arrStride : nullptr;
+      }
+      ptr += a.directAdv;
+      if (!src) { std::memset(dst + a.outOffset, 0, a.kind == Clr ? 4 : a.comps * sizeof(float)); continue; }
+      const auto type = static_cast<GXCompType>(a.compType);
+      if (a.kind == Clr) read_color_rgba8(src, type, a.le, dst + a.outOffset);
+      else if (type == GX_F32 && a.le) std::memcpy(dst + a.outOffset, src, a.comps * sizeof(float));
+      else {
+        float vals[3]{};
+        for (int c = 0; c < a.comps; ++c) vals[c] = read_comp(src + c * a.compBytes, type, a.scale, a.le);
+        std::memcpy(dst + a.outOffset, vals, a.comps * sizeof(float));
+      }
     }
   }
-  if (g_st.scratchIdx.empty()) return;
+  size_t k = 0;
+  if (indices) std::memcpy(outIdx, indices, iBytes);
+  else if (prim == GX_TRIANGLES) for (uint32_t i = 0; i < vtxCount; ++i) outIdx[k++] = i;
+  else if (prim == GX_TRIANGLESTRIP) for (uint32_t i = 2; i < vtxCount; ++i) {
+    outIdx[k++] = (i & 1) ? i - 1 : i - 2; outIdx[k++] = (i & 1) ? i - 2 : i - 1; outIdx[k++] = i;
+  } else if (prim == GX_TRIANGLEFAN) for (uint32_t i = 2; i < vtxCount; ++i) {
+    outIdx[k++] = 0; outIdx[k++] = i - 1; outIdx[k++] = i;
+  } else if (prim == GX_QUADS) for (uint32_t i = 0; i + 3 < vtxCount; i += 4) {
+    outIdx[k++] = i; outIdx[k++] = i + 1; outIdx[k++] = i + 2;
+    outIdx[k++] = i; outIdx[k++] = i + 2; outIdx[k++] = i + 3;
+  }
+  const auto tAfterUnp = std::chrono::steady_clock::now();
+  g_st.accUnpMs += std::chrono::duration<double, std::milli>(tAfterUnp - drawT0).count();
+  g_st.accVtxCount += vtxCount;
 
   XXH64_state_t hash;
   XXH64_reset(&hash, 0);
@@ -1765,7 +1828,6 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   auto& prog = *program;
   if (prog.failed || prog.program == 0) return;
 
-  auto& g = g_st.gl;
   const auto& tgt = active_target();
   if (g_st.boundFbo != tgt.fbo) { g.BindFramebuffer(kGL_FRAMEBUFFER, tgt.fbo); g_st.boundFbo = tgt.fbo; }
   if (g_st.boundProgram != prog.program) {
@@ -1940,54 +2002,24 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
 
   // 9. Stream VBO + IBO (unsynchronized map into 3-frame ring — zero Mali shadow copies!)
-  const size_t vBytes = g_st.scratchVtx.size();
-  const size_t iBytes = g_st.scratchIdx.size() * sizeof(uint16_t);
-  const GLuint curVbo = g_st.vbos[g_st.ringIdx];
-  const GLuint curIbo = g_st.ibos[g_st.ringIdx];
-  g.BindVertexArray(g_st.vao);
-  g.BindBuffer(kGL_ARRAY_BUFFER, curVbo);
-  if (g_st.vboOffset + vBytes > g_st.vboCapacity) {
-    g_st.accVboOvfl++;
-    g_st.frameVboOvfl++;
-    g_st.vboCapacity = std::max(g_st.vboCapacity * 2, g_st.vboCapacity + vBytes);
-    g_st.vboOffset = 0;
-    g.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.vboCapacity), nullptr, kGL_STREAM_DRAW);
-    g_st.ringVboCapacity[g_st.ringIdx] = g_st.vboCapacity;
+  const auto tAfterShd = std::chrono::steady_clock::now();
+  g_st.accShdMs += std::chrono::duration<double, std::milli>(tAfterShd - tAfterUnp).count();
+  g_st.accVboBytes += vBytes + iBytes;
+  if (!g_st.persistent) {
+    if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, vOff, vBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
+      std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
+    } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
+    if (void* ip = g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
+      std::memcpy(ip, outIdx, iBytes); g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+    } else g.BufferSubData(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, outIdx);
   }
-  const size_t vOff = g_st.vboOffset;
-  if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, static_cast<GLintptr>(vOff), static_cast<GLsizeiptr>(vBytes),
-                                  kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
-    std::memcpy(vp, g_st.scratchVtx.data(), vBytes);
-    g.UnmapBuffer(kGL_ARRAY_BUFFER);
-  } else {
-    g.BufferSubData(kGL_ARRAY_BUFFER, static_cast<GLintptr>(vOff), static_cast<GLsizeiptr>(vBytes), g_st.scratchVtx.data());
-  }
-  g_st.vboOffset += (vBytes + 15u) & ~15u;
-
-  g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, curIbo);
-  if (g_st.iboOffset + iBytes > g_st.iboCapacity) {
-    g_st.accVboOvfl++;
-    g_st.frameVboOvfl++;
-    g_st.iboCapacity = std::max(g_st.iboCapacity * 2, g_st.iboCapacity + iBytes);
-    g_st.iboOffset = 0;
-    g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
-    g_st.ringIboCapacity[g_st.ringIdx] = g_st.iboCapacity;
-  }
-  const size_t iOff = g_st.iboOffset;
-  if (void* ip = g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(iOff), static_cast<GLsizeiptr>(iBytes),
-                                  kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
-    std::memcpy(ip, g_st.scratchIdx.data(), iBytes);
-    g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
-  } else {
-    g.BufferSubData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(iOff), static_cast<GLsizeiptr>(iBytes),
-                    g_st.scratchIdx.data());
-  }
-  g_st.iboOffset += (iBytes + 15u) & ~15u;
+  const auto tAfterMap = std::chrono::steady_clock::now();
+  g_st.accMapMs += std::chrono::duration<double, std::milli>(tAfterMap - tAfterShd).count();
 
   int loc = 0;
   for (; loc < outputCount; ++loc) {
     const auto& a = outputAttrs[loc];
-    g.EnableVertexAttribArray(static_cast<GLuint>(loc));
+    if (loc >= g_st.maxEnabledAttribs) g.EnableVertexAttribArray(static_cast<GLuint>(loc));
     g.VertexAttribPointer(static_cast<GLuint>(loc), a.comps, a.type, a.normalized, static_cast<GLsizei>(outStride),
                           reinterpret_cast<const void*>(vOff + a.offset));
   }
@@ -1996,8 +2028,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
   g_st.maxEnabledAttribs = loc;
 
-  g.DrawElements(kGL_TRIANGLES, static_cast<GLsizei>(g_st.scratchIdx.size()), kGL_UNSIGNED_SHORT,
+  g.DrawElements(kGL_TRIANGLES, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
                  reinterpret_cast<const void*>(iOff));
+  g_st.vboOffset = vOff + ((vBytes + 15u) & ~size_t(15u));
+  g_st.iboOffset = iOff + ((iBytes + 15u) & ~size_t(15u));
+  g_st.accGlDrwMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tAfterMap).count();
   g_st.drawCount++;
 }
 
