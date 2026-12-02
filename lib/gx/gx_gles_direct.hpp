@@ -15,6 +15,7 @@ void shutdown() noexcept;
 void resize(uint32_t width, uint32_t height) noexcept;
 void begin_frame() noexcept;
 void end_frame() noexcept;
+void request_screenshot_ppm(const char* path) noexcept;
 void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes,
                const uint8_t* indices = nullptr, uint32_t indexCount = 0) noexcept;
 void copy_tex(const void* dest, bool clear) noexcept;

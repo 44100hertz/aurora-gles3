@@ -39,6 +39,7 @@ void shutdown() noexcept {}
 void resize(uint32_t, uint32_t) noexcept {}
 void begin_frame() noexcept {}
 void end_frame() noexcept {}
+void request_screenshot_ppm(const char*) noexcept {}
 void draw_prim(GXPrimitive, GXVtxFmt, uint16_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t) noexcept {}
 void copy_tex(const void*, bool) noexcept {}
 void begin_offscreen(uint32_t, uint32_t) noexcept {}
@@ -54,6 +55,7 @@ void get_render_target_size(uint32_t& w, uint32_t& h) noexcept { w = 0; h = 0; }
 namespace {
 
 constexpr Module Log{"aurora::gx-gles"};
+std::string screenshotPath;
 
 using GLenum = unsigned int;
 using GLboolean = unsigned char;
@@ -173,6 +175,7 @@ struct GLProcs {
   void (*CullFace)(GLenum) = nullptr;
   void (*FrontFace)(GLenum) = nullptr;
   void (*PixelStorei)(GLenum, GLint) = nullptr;
+  void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
   void (*GenVertexArrays)(GLsizei, GLuint*) = nullptr;
   void (*DeleteVertexArrays)(GLsizei, const GLuint*) = nullptr;
   void (*BindVertexArray)(GLuint) = nullptr;
@@ -221,6 +224,7 @@ struct GLProcs {
   void (*DeleteTextures)(GLsizei, const GLuint*) = nullptr;
   void (*BindTexture)(GLenum, GLuint) = nullptr;
   void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) = nullptr;
+  void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*) = nullptr;
   void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
   void (*GenFramebuffers)(GLsizei, GLuint*) = nullptr;
   void (*DeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
@@ -306,6 +310,13 @@ struct FboTarget : SamplerCache {
   GLuint depthRb = 0;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint64_t copyVersion = 0;
+  GLuint palTex = 0;
+  uint64_t palCopyVer = 0;
+  const void* palTlutData = nullptr;
+  uint32_t palTlutFmt = 0, palTlutVer = 0, palNumEntries = 0;
+  GXTexFmt palTexFmt = GX_TF_RGBA8;
+  GLint palWrapS = 0, palWrapT = 0, palMinF = 0, palMagF = 0;
 };
 
 struct DiskBinary {
@@ -330,6 +341,9 @@ struct DirectState {
   FboTarget efb{};
   FboTarget offscreen{};
   bool inOffscreen = false;
+  bool hasSavedOffscreenVp = false;
+  gfx::Viewport savedOffscreenVp{};
+  gfx::ClipRect savedOffscreenSc{};
   bool efbClearedThisFrame = false;
 
   GLuint vao = 0;
@@ -361,6 +375,7 @@ struct DirectState {
   absl::flat_hash_map<TexCacheKey, CachedTex> textures;
   absl::flat_hash_map<const void*, FboTarget> copyTargets;
 
+  std::vector<uint8_t> scratchPalRaw, scratchPalOut;
   std::vector<uint8_t> scratchVtx;
   std::vector<uint16_t> scratchIdx;
 
@@ -407,7 +422,7 @@ uint32_t scaled_size(uint32_t size) {
   return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
 }
 
-constexpr uint32_t kDiskCacheVersion = 3;
+constexpr uint32_t kDiskCacheVersion = 4;
 
 std::string disk_cache_path() {
   return std::string(g_config.cachePath ? g_config.cachePath : "/tmp") + "/gx_gles_progs.bin";
@@ -516,6 +531,7 @@ bool load_all_procs(GLProcs& g) {
   ok &= load_gl(g.CullFace, "glCullFace");
   ok &= load_gl(g.FrontFace, "glFrontFace");
   ok &= load_gl(g.PixelStorei, "glPixelStorei");
+  ok &= load_gl(g.ReadPixels, "glReadPixels");
   ok &= load_gl(g.GenVertexArrays, "glGenVertexArrays");
   ok &= load_gl(g.DeleteVertexArrays, "glDeleteVertexArrays");
   ok &= load_gl(g.BindVertexArray, "glBindVertexArray");
@@ -560,6 +576,7 @@ bool load_all_procs(GLProcs& g) {
   ok &= load_gl(g.DeleteTextures, "glDeleteTextures");
   ok &= load_gl(g.BindTexture, "glBindTexture");
   ok &= load_gl(g.TexImage2D, "glTexImage2D");
+  ok &= load_gl(g.TexSubImage2D, "glTexSubImage2D");
   ok &= load_gl(g.TexParameteri, "glTexParameteri");
   g.InvalidateFramebuffer = reinterpret_cast<decltype(g.InvalidateFramebuffer)>(SDL_GL_GetProcAddress("glInvalidateFramebuffer"));
   g.FenceSync = reinterpret_cast<decltype(g.FenceSync)>(SDL_GL_GetProcAddress("glFenceSync"));
@@ -584,6 +601,7 @@ void destroy_fbo(FboTarget& f) {
   g_st.boundFbo = ~GLuint(0);
   if (f.fbo) g_st.gl.DeleteFramebuffers(1, &f.fbo);
   if (f.colorTex) g_st.gl.DeleteTextures(1, &f.colorTex);
+  if (f.palTex) g_st.gl.DeleteTextures(1, &f.palTex);
   if (f.depthRb) g_st.gl.DeleteRenderbuffers(1, &f.depthRb);
   f = {};
 }
@@ -982,9 +1000,74 @@ GLuint resolve_texture(GXTexMapID id) {
   }
   // Check if this address is an EFB copy target
   if (auto it = g_st.copyTargets.find(obj.data); it != g_st.copyTargets.end() && it->second.colorTex != 0) {
-    bind_texture(static_cast<int>(id), it->second.colorTex);
-    apply_sampler(it->second, obj);
-    return it->second.colorTex;
+    auto& target = it->second;
+    const auto* tlut = is_palette_format(obj.format()) && obj.tlut < MaxTluts
+                           ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
+    if (tlut && tlut->data && tlut->numEntries > 0) {
+      auto& g = g_st.gl;
+      if (!target.palTex || target.palCopyVer != target.copyVersion || target.palTlutData != tlut->data ||
+          target.palTlutFmt != static_cast<uint32_t>(tlut->format) || target.palTlutVer != tlut->tlutDataVersion ||
+          target.palNumEntries != tlut->numEntries || target.palTexFmt != obj.format()) {
+        const size_t pixels = size_t(target.width) * target.height;
+        auto& raw = g_st.scratchPalRaw;
+        auto& out = g_st.scratchPalOut;
+        raw.resize(pixels * 4);
+        out.resize(pixels * 4);
+        GLint oldReadFbo = 0;
+        g.GetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &oldReadFbo);
+        g.BindFramebuffer(kGL_READ_FRAMEBUFFER, target.fbo);
+        // The copy blit already places the GX top row at GL row zero.
+        g.ReadPixels(0, 0, target.width, target.height, kGL_RGBA, kGL_UNSIGNED_BYTE, raw.data());
+        g.BindFramebuffer(kGL_READ_FRAMEBUFFER, static_cast<GLuint>(oldReadFbo));
+        const auto* palette = static_cast<const uint8_t*>(tlut->data);
+        const auto expand = [](unsigned value, unsigned max) { return static_cast<uint8_t>((value * 255) / max); };
+        for (size_t i = 0; i < pixels; ++i) {
+          const uint32_t idx = std::min<uint32_t>(obj.format() == GX_TF_C4 ? raw[i * 4] >> 4 : raw[i * 4],
+                                                  tlut->numEntries - 1);
+          const uint16_t v = read_u16(palette + idx * 2, false);
+          auto* rgba = out.data() + i * 4;
+          if (tlut->format == GX_TL_IA8) {
+            rgba[0] = rgba[1] = rgba[2] = v & 0xff; rgba[3] = v >> 8;
+          } else if (tlut->format == GX_TL_RGB565) {
+            rgba[0] = expand((v >> 11) & 31, 31); rgba[1] = expand((v >> 5) & 63, 63);
+            rgba[2] = expand(v & 31, 31); rgba[3] = 255;
+          } else if (v & 0x8000) {
+            rgba[0] = expand((v >> 10) & 31, 31); rgba[1] = expand((v >> 5) & 31, 31);
+            rgba[2] = expand(v & 31, 31); rgba[3] = 255;
+          } else {
+            rgba[0] = expand((v >> 8) & 15, 15); rgba[1] = expand((v >> 4) & 15, 15);
+            rgba[2] = expand(v & 15, 15); rgba[3] = expand((v >> 12) & 7, 7);
+          }
+        }
+        const bool allocate = !target.palTex;
+        if (allocate) g.GenTextures(1, &target.palTex);
+        g_st.boundTex[id] = ~GLuint(0);
+        bind_texture(static_cast<int>(id), target.palTex);
+        g.PixelStorei(kGL_UNPACK_ALIGNMENT, 1);
+        if (allocate) {
+          g.TexImage2D(kGL_TEXTURE_2D, 0, kGL_RGBA8, target.width, target.height, 0, kGL_RGBA,
+                       kGL_UNSIGNED_BYTE, out.data());
+        } else {
+          g.TexSubImage2D(kGL_TEXTURE_2D, 0, 0, 0, target.width, target.height, kGL_RGBA,
+                          kGL_UNSIGNED_BYTE, out.data());
+        }
+        target.palCopyVer = target.copyVersion;
+        target.palTlutData = tlut->data;
+        target.palTlutFmt = static_cast<uint32_t>(tlut->format);
+        target.palTlutVer = tlut->tlutDataVersion;
+        target.palNumEntries = tlut->numEntries;
+        target.palTexFmt = static_cast<GXTexFmt>(obj.format());
+      }
+      bind_texture(static_cast<int>(id), target.palTex);
+      SamplerCache sampler{target.palWrapS, target.palWrapT, target.palMinF, target.palMagF};
+      apply_sampler(sampler, obj);
+      target.palWrapS = sampler.wrapS; target.palWrapT = sampler.wrapT;
+      target.palMinF = sampler.minFilter; target.palMagF = sampler.magFilter;
+      return target.palTex;
+    }
+    bind_texture(static_cast<int>(id), target.colorTex);
+    apply_sampler(target, obj);
+    return target.colorTex;
   }
   if (!obj.data) return g_st.whiteTex;
 
@@ -1502,8 +1585,24 @@ void begin_frame() noexcept {
   g_st.frameBeginMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
+void request_screenshot_ppm(const char* path) noexcept { screenshotPath = path ? path : ""; }
+
 void end_frame() noexcept {
   if (!g_st.initialized) return;
+  if (!screenshotPath.empty()) {
+    const auto w = g_st.efb.width, h = g_st.efb.height;
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+    g_st.gl.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_st.efb.fbo);
+    g_st.gl.ReadPixels(0, 0, w, h, kGL_RGBA, kGL_UNSIGNED_BYTE, rgba.data());
+    std::ofstream out(screenshotPath, std::ios::binary);
+    out << "P6\n" << w << ' ' << h << "\n255\n";
+    for (uint32_t y = h; y > 0; --y)
+      for (uint32_t x = 0; x < w; ++x)
+        out.write(reinterpret_cast<const char*>(&rgba[(static_cast<size_t>(y - 1) * w + x) * 4]), 3);
+    if (out) Log.info("Saved direct GLES screenshot: {}", screenshotPath);
+    else Log.error("Failed to save direct GLES screenshot: {}", screenshotPath);
+    screenshotPath.clear();
+  }
   reset_gl_state_cache();
   const auto tBlit0 = std::chrono::steady_clock::now();
   auto& g = g_st.gl;
@@ -1577,6 +1676,13 @@ void begin_offscreen(uint32_t width, uint32_t height) noexcept {
   if (!g_st.initialized || width == 0 || height == 0) return;
   reset_gl_state_cache();
   if (ensure_fbo(g_st.offscreen, width, height, true)) {
+    if (!g_st.hasSavedOffscreenVp) {
+      g_st.savedOffscreenVp = g_gxState.renderViewport;
+      g_st.savedOffscreenSc = g_gxState.renderScissor;
+      g_st.hasSavedOffscreenVp = true;
+    }
+    g_gxState.renderViewport = {0.f, 0.f, float(width), float(height), 0.f, 1.f};
+    g_gxState.renderScissor = {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
     g_st.inOffscreen = true;
     auto& g = g_st.gl;
     g.BindFramebuffer(kGL_FRAMEBUFFER, g_st.offscreen.fbo);
@@ -1593,6 +1699,11 @@ void end_offscreen() noexcept {
   if (!g_st.initialized) return;
   reset_gl_state_cache();
   g_st.inOffscreen = false;
+  if (g_st.hasSavedOffscreenVp) {
+    g_gxState.renderViewport = g_st.savedOffscreenVp;
+    g_gxState.renderScissor = g_st.savedOffscreenSc;
+    g_st.hasSavedOffscreenVp = false;
+  }
   g_st.gl.BindFramebuffer(kGL_FRAMEBUFFER, g_st.efb.fbo);
 }
 
@@ -1621,6 +1732,7 @@ void copy_tex(const void* dest, bool clear) noexcept {
       // GX texture row zero is the top row; texture uploads put that row at GL y=0.
       g.BlitFramebuffer(x0, glY0, x1, glY1, 0, static_cast<GLint>(dst.height), static_cast<GLint>(dst.width), 0,
                         kGL_COLOR_BUFFER_BIT, kGL_LINEAR);
+      ++dst.copyVersion;
     }
   }
   g.BindFramebuffer(kGL_FRAMEBUFFER, srcTarget.fbo);
@@ -1681,7 +1793,6 @@ void get_render_target_size(uint32_t& width, uint32_t& height) noexcept {
 void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes,
                const uint8_t* indices, uint32_t indexCount) noexcept {
   if (!g_st.initialized || !g_st.frameReady || vtxCount == 0 || !vtxData || vtxBytes == 0 || (indices && indexCount == 0)) return;
-  if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) return;
   const auto drawT0 = std::chrono::steady_clock::now();
   struct DrawTimer {
     std::chrono::steady_clock::time_point t0;
@@ -1787,7 +1898,9 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     inVertexStride += a.directAdv;
   }
   if (inVertexStride * vtxCount > vtxBytes) return;
-  size_t drawIndexCount = indices ? indexCount : prim == GX_TRIANGLES ? vtxCount :
+  size_t drawIndexCount = indices ? indexCount :
+      (prim == GX_LINES || prim == GX_LINESTRIP) ? (vtxCount >= 2 ? vtxCount : 0) :
+      (prim == GX_POINTS || prim == GX_TRIANGLES) ? vtxCount :
       (prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN) ? (vtxCount >= 3 ? size_t(vtxCount - 2) * 3 : 0) :
       prim == GX_QUADS ? size_t(vtxCount / 4) * 6 : 0;
   if (!drawIndexCount) return;
@@ -1850,7 +1963,8 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
   size_t k = 0;
   if (indices) std::memcpy(outIdx, indices, iBytes);
-  else if (prim == GX_TRIANGLES) for (uint32_t i = 0; i < vtxCount; ++i) outIdx[k++] = i;
+  else if (prim == GX_TRIANGLES || prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS)
+    for (uint32_t i = 0; i < vtxCount; ++i) outIdx[k++] = i;
   else if (prim == GX_TRIANGLESTRIP) for (uint32_t i = 2; i < vtxCount; ++i) {
     outIdx[k++] = (i & 1) ? i - 1 : i - 2; outIdx[k++] = (i & 1) ? i - 2 : i - 1; outIdx[k++] = i;
   } else if (prim == GX_TRIANGLEFAN) for (uint32_t i = 2; i < vtxCount; ++i) {
@@ -2256,7 +2370,9 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
   g_st.maxEnabledAttribs = loc;
 
-  g.DrawElements(kGL_TRIANGLES, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
+  const GLenum glMode = prim == GX_LINES ? kGL_LINES : prim == GX_LINESTRIP ? kGL_LINE_STRIP :
+                        prim == GX_POINTS ? kGL_POINTS : kGL_TRIANGLES;
+  g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
                  reinterpret_cast<const void*>(iOff));
   g_st.vboOffset = vOff + ((vBytes + 15u) & ~size_t(15u));
   g_st.iboOffset = iOff + ((iBytes + 15u) & ~size_t(15u));

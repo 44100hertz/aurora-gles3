@@ -30,6 +30,9 @@
 
 #include <SDL3/SDL_filesystem.h>
 #include <magic_enum.hpp>
+#include <fstream>
+#include <string>
+#include <utility>
 
 #include "system_info.hpp"
 #include "tracy/Tracy.hpp"
@@ -47,6 +50,7 @@ constexpr Module Log{"aurora"};
 using webgpu::g_device;
 using webgpu::g_queue;
 using webgpu::g_surface;
+std::string screenshotPath;
 
 uint32_t clamp_scissor_coord(double value, uint32_t maximum) noexcept {
   if (!std::isfinite(value)) {
@@ -345,7 +349,8 @@ void end_frame() noexcept {
   }
 #endif
 
-  gfx::end_frame([presentSlot, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
+  auto capturePath = std::exchange(screenshotPath, {});
+  gfx::end_frame([presentSlot, capturePath = std::move(capturePath), rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
     const auto finT0 = std::chrono::steady_clock::now();
@@ -374,6 +379,25 @@ void end_frame() noexcept {
       }
     }
 
+    wgpu::Buffer captureBuffer;
+    uint32_t captureWidth = 0, captureHeight = 0, capturePitch = 0;
+    bool captureBgra = false;
+    if (!capturePath.empty()) {
+      const auto& source = webgpu::g_graphicsConfig.msaaSamples > 1
+                               ? webgpu::present_source() : webgpu::efb_color_for_slot(presentSlot);
+      captureWidth = source.size.width;
+      captureHeight = source.size.height;
+      capturePitch = (captureWidth * 4 + 255) & ~255u;
+      captureBgra = source.format == wgpu::TextureFormat::BGRA8Unorm;
+      const wgpu::BufferDescriptor desc{.label = "Screenshot readback",
+          .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst,
+          .size = uint64_t{capturePitch} * captureHeight};
+      captureBuffer = g_device.CreateBuffer(&desc);
+      const wgpu::TexelCopyTextureInfo src{.texture = source.texture};
+      const wgpu::TexelCopyBufferInfo dst{.layout = {.bytesPerRow = capturePitch}, .buffer = captureBuffer};
+      const wgpu::Extent3D size{captureWidth, captureHeight, 1};
+      encoder.CopyTextureToBuffer(&src, &dst, &size);
+    }
     const bool canPresent = currentTexture && currentView;
     if (canPresent) {
       wgpu::BindGroup presentBindGroup;
@@ -455,6 +479,31 @@ void end_frame() noexcept {
       g_queue.Submit(1, &buffer);
       const auto st1 = std::chrono::steady_clock::now();
       webgpu::wayland_readback::g_submitMsAcc += std::chrono::duration<double, std::milli>(st1 - st0).count();
+    }
+    if (captureBuffer) {
+      const auto size = uint64_t{capturePitch} * captureHeight;
+      wgpu::MapAsyncStatus result = wgpu::MapAsyncStatus::CallbackCancelled;
+      const auto future = captureBuffer.MapAsync(wgpu::MapMode::Read, 0, size, wgpu::CallbackMode::WaitAnyOnly,
+          [&](wgpu::MapAsyncStatus status, wgpu::StringView) { result = status; });
+      const auto waited = webgpu::g_instance.WaitAny(future, UINT64_MAX);
+      if (waited == wgpu::WaitStatus::Success && result == wgpu::MapAsyncStatus::Success) {
+        const auto* data = static_cast<const uint8_t*>(captureBuffer.GetConstMappedRange(0, size));
+        std::ofstream out(capturePath, std::ios::binary);
+        out << "P6\n" << captureWidth << ' ' << captureHeight << "\n255\n";
+        for (uint32_t y = 0; y < captureHeight; ++y) {
+          for (uint32_t x = 0; x < captureWidth; ++x) {
+            const auto* pixel = data + size_t{y} * capturePitch + x * 4;
+            const char rgb[]{static_cast<char>(pixel[captureBgra ? 2 : 0]), static_cast<char>(pixel[1]),
+                             static_cast<char>(pixel[captureBgra ? 0 : 2])};
+            out.write(rgb, 3);
+          }
+        }
+        if (out) Log.info("Saved screenshot: {}", capturePath);
+        else Log.error("Failed to save screenshot: {}", capturePath);
+        captureBuffer.Unmap();
+      } else {
+        Log.error("Failed to map screenshot: {}", capturePath);
+      }
     }
     webgpu::gpu_prof::after_submit();
     if (webgpu::g_waylandReadbackPresent) {
@@ -543,6 +592,17 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+void aurora_request_screenshot_ppm(const char* path) {
+#ifdef AURORA_ENABLE_GX
+  if (aurora::gx::gles_direct::enabled()) {
+    aurora::gx::gles_direct::request_screenshot_ppm(path);
+  } else {
+    aurora::screenshotPath = path ? path : "";
+  }
+#else
+  (void)path;
+#endif
+}
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {
