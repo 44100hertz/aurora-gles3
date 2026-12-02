@@ -408,6 +408,9 @@ struct DirectState {
   int lastOutputCount = -1;
   std::array<OutputAttr, 16> lastOutputAttrs{};
   std::array<SlotTextureCache, 8> slotTextures{};
+  CachedProgram* lastProg = nullptr;
+  GXVtxFmt lastDrawFmt = GX_MAX_VTXFMT;
+  bool lastAnyPostMtx = false;
 
   absl::flat_hash_map<uint64_t, CachedProgram> programs;
   absl::flat_hash_map<TexCacheKey, CachedTex> textures;
@@ -526,6 +529,7 @@ void invalidate_texture_bindings() { g_st.boundTex.fill(~GLuint(0)); g_st.active
 void reset_gl_state_cache() {
   g_st.lastOutputCount = -1;
   g_st.slotTextures = {};
+  g_st.lastProg = nullptr;
   invalidate_texture_bindings();
   g_st.boundFbo = ~GLuint(0);
   g_st.hasVp = g_st.hasDepthRange = g_st.hasScissor = false;
@@ -1778,6 +1782,7 @@ void end_offscreen() noexcept {
 void copy_tex(const void* dest, bool clear) noexcept {
   if (!g_st.initialized) return;
   g_st.slotTextures = {};
+  g_st.lastProg = nullptr;
   g_st.boundFbo = ~GLuint(0);
   g_st.curScissorEnabled = -1;
   if (clear) g_st.curColorMask = g_st.curDepthMask = -1;
@@ -1823,6 +1828,7 @@ void copy_tex(const void* dest, bool clear) noexcept {
 void evict_texture(uint32_t texObjId) noexcept {
   if (!g_st.initialized) return;
   g_st.slotTextures = {};
+  g_st.lastProg = nullptr;
   invalidate_texture_bindings();
   g_st.accTexEvict++;
   for (auto it = g_st.textures.begin(); it != g_st.textures.end();) {
@@ -1838,6 +1844,7 @@ void evict_texture(uint32_t texObjId) noexcept {
 void evict_copy_texture(const void* dest) noexcept {
   if (!g_st.initialized) return;
   g_st.slotTextures = {};
+  g_st.lastProg = nullptr;
   invalidate_texture_bindings();
   if (auto it = g_st.copyTargets.find(dest); it != g_st.copyTargets.end()) {
     destroy_fbo(it->second);
@@ -1848,6 +1855,7 @@ void evict_copy_texture(const void* dest) noexcept {
 void invalidate_textures() noexcept {
   if (!g_st.initialized) return;
   g_st.slotTextures = {};
+  g_st.lastProg = nullptr;
   invalidate_texture_bindings();
   g_st.accTexInv++;
   g_st.frameTexInv++;
@@ -2010,12 +2018,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   if (!reserve(kGL_ARRAY_BUFFER, vBytes, g_st.vboOffset, g_st.vboCapacity, g_st.ringVboCapacity[slot], g_st.vbos[slot], g_st.ringVboPtr[slot]) ||
       (!drawArrays && !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot]))) return;
   const size_t vOff = g_st.vboOffset, iOff = g_st.iboOffset;
-  if (!g_st.persistent) {
-    g_st.scratchVtx.resize(vBytes); if (!drawArrays) g_st.scratchIdx.resize(drawIndexCount);
-  }
-  uint8_t* vertices = g_st.persistent ? g_st.ringVboPtr[slot] + vOff : g_st.scratchVtx.data();
-  uint16_t* outIdx = drawArrays ? nullptr : g_st.persistent
-      ? reinterpret_cast<uint16_t*>(g_st.ringIboPtr[slot] + iOff) : g_st.scratchIdx.data();
+  // Unpack into L1-cached scratch first: scattered writes to uncached Mali coherent DMA memory are ~2x slower.
+  g_st.scratchVtx.resize(vBytes);
+  if (!drawArrays) g_st.scratchIdx.resize(drawIndexCount);
+  uint8_t* vertices = g_st.scratchVtx.data();
+  uint16_t* outIdx = drawArrays ? nullptr : g_st.scratchIdx.data();
   struct FastAttr { const ActiveAttr* attr = nullptr; size_t input = 0; };
   FastAttr pn, pos, nrm, tex0, tex1;
   bool fast = true;
@@ -2113,6 +2120,14 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   g_st.accUnpMs += std::chrono::duration<double, std::milli>(tAfterUnp - drawT0).count();
   g_st.accVtxCount += vtxCount;
 
+  const bool cleanAll = g_gxState.dirty == 0 && fmt == g_st.lastDrawFmt && g_st.lastProg != nullptr;
+  const bool cleanPipe = (g_gxState.dirty & DirtyPipeline) == 0 && fmt == g_st.lastDrawFmt && g_st.lastProg != nullptr;
+  if (!cleanAll) {
+  const uint8_t texGenCount = std::min<uint8_t>(g_gxState.numTexGens, 8);
+  bool anyPostMtx = g_st.lastAnyPostMtx;
+  CachedProgram* program = cleanPipe ? g_st.lastProg : nullptr;
+  if (!program) {
+  g_st.lastProg = nullptr;
   XXH64_state_t hash;
   XXH64_reset(&hash, 0);
   const auto addKey = [&](const auto& value) { XXH64_update(&hash, &value, sizeof(value)); };
@@ -2125,9 +2140,8 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     addKey(mask);
   }
   for (int i = 0; i < 8; ++i) { addKey(hasTex[i]); addKey(texComps[i]); }
-  const uint8_t texGenCount = std::min<uint8_t>(g_gxState.numTexGens, 8);
   addKey(texGenCount);
-  bool anyPostMtx = false;
+  anyPostMtx = false;
   for (uint8_t i = 0; i < texGenCount; ++i) {
     const auto& t = g_gxState.tcgs[i];
     addKey(t.type); addKey(t.src); addKey(t.mtx); addKey(t.postMtx); addKey(t.normalize);
@@ -2148,7 +2162,6 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   addKey(alphaEnabled);
   if (alphaEnabled) { addKey(g_gxState.alphaCompare.comp0); addKey(g_gxState.alphaCompare.comp1); addKey(g_gxState.alphaCompare.op); }
   const uint64_t key = XXH64_digest(&hash);
-  CachedProgram* program = nullptr;
   if (auto it = g_st.programs.find(key); it != g_st.programs.end()) {
     program = &it->second;
   } else {
@@ -2278,6 +2291,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
 
   // 6. Get or compile GLES 3.2 program
   program = &get_or_compile_program(key, gxFmt, xf, tev);
+  }
   }
   auto& prog = *program;
   if (prog.failed || prog.program == 0) return;
@@ -2500,12 +2514,20 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     }
     g_st.curCullMode = cull;
   }
+  g_st.lastProg = program;
+  g_st.lastDrawFmt = fmt;
+  g_st.lastAnyPostMtx = anyPostMtx;
+  g_gxState.dirty = 0;
+  } // !cleanAll
 
   // 9. Stream VBO + IBO (unsynchronized map into 3-frame ring — zero Mali shadow copies!)
   const auto tAfterShd = std::chrono::steady_clock::now();
   g_st.accShdMs += std::chrono::duration<double, std::milli>(tAfterShd - tAfterUnp).count();
   g_st.accVboBytes += vBytes + iBytes;
-  if (!g_st.persistent) {
+  if (g_st.persistent) {
+    std::memcpy(g_st.ringVboPtr[slot] + vOff, vertices, vBytes);
+    if (!drawArrays) std::memcpy(g_st.ringIboPtr[slot] + iOff, outIdx, iBytes);
+  } else {
     if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, vOff, vBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
       std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
     } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
