@@ -333,22 +333,22 @@ inline void copy_to_buffer(const wgpu::CommandEncoder& encoder) {
 }
 
 inline void publish() {
-  if (skip_copy()) return;
+  if (!g_eglZeroCopy && skip_copy()) return;
   const auto t0 = std::chrono::steady_clock::now();
   if (g_eglZeroCopy) {
     const uint32_t curIdx = g_eglWriteIdx;
-    const uint32_t prevIdx = curIdx ^ 1u;
-    g_eglSlots[curIdx].doneFuture = g_queue.OnSubmittedWorkDone(
+    auto future = g_queue.OnSubmittedWorkDone(
         wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
-    g_eglSlots[curIdx].inFlight = true;
-    if (g_eglSlots[prevIdx].inFlight) {
-      g_instance.WaitAny(g_eglSlots[prevIdx].doneFuture, UINT64_MAX);
-      g_eglSlots[prevIdx].inFlight = false;
+    if (g_instance.WaitAny(future, UINT64_MAX) != wgpu::WaitStatus::Success) {
+      Log.warn("Wayland EGL: failed to wait for rendering");
+      return;
+    }
+    {
       std::lock_guard lock{pendingMutex};
-      g_eglReadySlot = static_cast<int>(prevIdx);
+      g_eglReadySlot = static_cast<int>(curIdx);
       ready = true;
     }
-    g_eglWriteIdx = prevIdx;
+    g_eglWriteIdx = curIdx ^ 1u;
     const auto t1 = std::chrono::steady_clock::now();
     g_publishMsAcc += std::chrono::duration<double, std::milli>(t1 - t0).count();
     g_publishCount++;
@@ -380,6 +380,8 @@ inline void publish() {
 }
 
 inline bool present() {
+  // Same lock order as resize and publish; also prevents slot reuse while blitting.
+  std::lock_guard presLock{eglPresentMutex};
   int slotToPresent = -1;
   {
     std::lock_guard lock{pendingMutex};
@@ -400,7 +402,6 @@ inline bool present() {
   uint32_t outH = display.height;
   if (g_eglZeroCopy) {
     if (slotToPresent < 0) return false;
-    std::lock_guard presLock{eglPresentMutex};
     if (!g_eglZeroCopy || !g_sdlGlCtx || g_eglSlots[slotToPresent].glFbo == 0) return false;
     if (!SDL_GL_MakeCurrent(sdlWindow, g_sdlGlCtx)) return false;
     static const bool noFlip = SDL_GetHintBoolean("AURORA_EGL_NOFLIP", false);
@@ -418,6 +419,8 @@ inline bool present() {
     }
     fnGlBindFramebuffer(kGL_FRAMEBUFFER, 0);
     ok = SDL_GL_SwapWindow(sdlWindow);
+    // The next Dawn submission may overwrite this image in another context.
+    fnGlFinish();
     SDL_GL_MakeCurrent(nullptr, nullptr);
     outW = g_eglWidth;
     outH = g_eglHeight;

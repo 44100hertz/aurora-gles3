@@ -15,11 +15,13 @@ void shutdown() noexcept;
 void resize(uint32_t width, uint32_t height) noexcept;
 void begin_frame() noexcept;
 void end_frame() noexcept;
-void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes) noexcept;
+void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes,
+               const uint8_t* indices = nullptr, uint32_t indexCount = 0) noexcept;
 void copy_tex(const void* dest, bool clear) noexcept;
 void begin_offscreen(uint32_t width, uint32_t height) noexcept;
 void end_offscreen() noexcept;
 void evict_texture(uint32_t texObjId) noexcept;
+void evict_copy_texture(const void* dest) noexcept;
 void invalidate_textures() noexcept;
 void get_render_target_size(uint32_t& width, uint32_t& height) noexcept;
 

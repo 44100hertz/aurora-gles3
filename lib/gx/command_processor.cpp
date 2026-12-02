@@ -33,12 +33,12 @@ void set_direct_draw_probe(DirectDrawProbe probe) noexcept { sDirectDrawProbe = 
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
-u16 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
-  u16 numIndices = 0;
+u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u32 vtxStart, u32 vtxCount) noexcept {
+  u32 numIndices = 0;
   if (prim == GX_QUADS) {
     buf.reserve_extra((vtxCount / 4) * 6 * sizeof(u16));
 
-    for (u16 v = 0; v < vtxCount; v += 4) {
+    for (u32 v = 0; v + 3 < vtxCount; v += 4) {
       u16 idx0 = vtxStart + v;
       u16 idx1 = vtxStart + v + 1;
       u16 idx2 = vtxStart + v + 2;
@@ -56,26 +56,26 @@ u16 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxC
     }
   } else if (prim == GX_TRIANGLES) {
     buf.reserve_extra(vtxCount * sizeof(u16));
-    for (u16 v = 0; v < vtxCount; ++v) {
+    for (u32 v = 0; v < vtxCount; ++v) {
       const u16 idx = vtxStart + v;
       buf.append(idx);
       ++numIndices;
     }
   } else if (prim == GX_TRIANGLEFAN) {
-    buf.reserve_extra(((u32(vtxCount) - 3) * 3 + 3) * sizeof(u16));
-    for (u16 v = 0; v < vtxCount; ++v) {
+    buf.reserve_extra((vtxCount < 3 ? vtxCount : (vtxCount - 2) * 3) * sizeof(u16));
+    for (u32 v = 0; v < vtxCount; ++v) {
       const u16 idx = vtxStart + v;
       if (v < 3) {
         buf.append(idx);
         ++numIndices;
         continue;
       }
-      buf.append(std::array{vtxStart, static_cast<u16>(idx - 1), idx});
+      buf.append(std::array{static_cast<u16>(vtxStart), static_cast<u16>(idx - 1), idx});
       numIndices += 3;
     }
   } else if (prim == GX_TRIANGLESTRIP) {
-    buf.reserve_extra(((static_cast<u32>(vtxCount) - 3) * 3 + 3) * sizeof(u16));
-    for (u16 v = 0; v < vtxCount; ++v) {
+    buf.reserve_extra((vtxCount < 3 ? vtxCount : (vtxCount - 2) * 3) * sizeof(u16));
+    for (u32 v = 0; v < vtxCount; ++v) {
       const u16 idx = vtxStart + v;
       if (v < 3) {
         buf.append(idx);
@@ -522,10 +522,17 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 #endif
 
+  if ((prim == GX_QUADS && vtxCount < 4) ||
+      ((prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN) && vtxCount < 3)) {
+    return;
+  }
+
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
-  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
+  const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
+                        lastDraw->vtxCount + u32(vtxCount) <= 65536 &&
+                        (lastDraw->indexCount != 0 ? lastDraw->indexCount % 3 == 0 : lastDraw->vtxCount % 3 == 0);
 
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
@@ -738,7 +745,12 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {
     evict_tlut_object(reader.read<u32>());
   } else if (subCmd == GX_AURORA_DESTROY_COPY_TEX) {
-    evict_copy_texture(reinterpret_cast<const void*>(reader.read<u64>()));
+    const auto* dest = reinterpret_cast<const void*>(reader.read<u64>());
+    if (gles_direct::enabled()) {
+      gles_direct::evict_copy_texture(dest);
+    } else {
+      evict_copy_texture(dest);
+    }
   } else if (subCmd == GX_AURORA_DRAW_SIZED) {
     const u8 cmd = reader.read<u8>();
     const u32 byteLen = reader.read<u32>();
@@ -778,10 +790,12 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
     const auto vertexData = reader.take(totalVtxBytes);
-  if (gles_direct::enabled()) {
-    gles_direct::draw_prim(prim, fmt, vtxCount, vertexData.data(), totalVtxBytes);
-    return;
-  }
+    if (gles_direct::enabled()) {
+      if (indexCount != 0) {
+        gles_direct::draw_prim(prim, fmt, vtxCount, vertexData.data(), totalVtxBytes, indexData.data(), indexCount);
+      }
+      return;
+    }
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);

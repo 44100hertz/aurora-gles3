@@ -16,6 +16,7 @@
 #include "webgpu/gpu_prof.hpp"
 #include "webgpu/wayland_readback.hpp"
 #include <webgpu/webgpu_cpp.h>
+#include <imgui.h>
 #endif
 
 #ifdef AURORA_ENABLE_RMLUI
@@ -143,12 +144,14 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
       windowCreated = true;
     } else {
       window::destroy_window();
+      AURORA_ASSERT(false, "Failed to initialize direct GX GLES");
     }
   }
   if (!windowCreated && selectedBackend != BACKEND_AUTO && window::create_window(selectedBackend)) {
     if (webgpu::initialize(selectedBackend, config.allowCpuAdapter)) {
       windowCreated = true;
     } else {
+      webgpu::wayland_readback::shutdown();
       window::destroy_window();
     }
   }
@@ -163,6 +166,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
         windowCreated = true;
         break;
       } else {
+        webgpu::wayland_readback::shutdown();
         window::destroy_window();
       }
     }
@@ -236,6 +240,7 @@ void shutdown() noexcept {
   gx::fifo::shutdown();
   if (gx::gles_direct::enabled()) {
     gx::gles_direct::shutdown();
+    ImGui::DestroyContext();
     input::shutdown();
     window::shutdown();
     return;
@@ -324,7 +329,8 @@ void end_frame() noexcept {
   auto imguiDrawData = imgui::freeze();
 
   const size_t presentSlot = gfx::detail::current_frame_slot();
-  const auto& presentSource = webgpu::efb_color_for_slot(presentSlot);
+  const auto& presentSource = webgpu::g_graphicsConfig.msaaSamples > 1
+                                  ? webgpu::present_source() : webgpu::efb_color_for_slot(presentSlot);
   const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                                            webgpu::g_graphicsConfig.surfaceConfiguration.height,
                                                            presentSource.size.width, presentSource.size.height);
@@ -343,6 +349,9 @@ void end_frame() noexcept {
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
     const auto finT0 = std::chrono::steady_clock::now();
+    // Keep the SDL blit out of the entire acquire/submit/completion interval.
+    std::unique_lock<std::mutex> presentLock{webgpu::wayland_readback::eglPresentMutex, std::defer_lock};
+    if (webgpu::g_waylandReadbackPresent) presentLock.lock();
     wgpu::Texture currentTexture;
     wgpu::TextureView currentView;
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
@@ -371,7 +380,8 @@ void end_frame() noexcept {
       if (rmlBindGroup && !rmlOverlay) {
         presentBindGroup = rmlBindGroup;
       } else {
-        const auto& slotSource = webgpu::efb_color_for_slot(presentSlot);
+        const auto& slotSource = webgpu::g_graphicsConfig.msaaSamples > 1
+                                     ? webgpu::present_source() : webgpu::efb_color_for_slot(presentSlot);
         const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, &slotSource);
         if (&resampledSource == &slotSource) {
           presentBindGroup = webgpu::copy_bind_group_for_slot(presentSlot);
@@ -491,6 +501,7 @@ void end_frame() noexcept {
         break;
       }
     }
+    if (presentLock.owns_lock()) presentLock.unlock();
     const auto asT0 = std::chrono::steady_clock::now();
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {

@@ -127,6 +127,13 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     gfx::bind_pipeline(pipeline.prepass, pass);
     draw();
     if (gfx::detail::between_gx_prepass(pass)) {
+      pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+      g_lastImm = data.immediateData;
+      g_hasLastImm = true;
+      if (data.indexCount != 0) {
+        pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, 0, gfx::IndexBufferSize);
+        g_indexBufferBound = true;
+      }
       const std::array offsets{data.uniformRange.offset};
       pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
       g_lastUniformOffset = data.uniformRange.offset;
