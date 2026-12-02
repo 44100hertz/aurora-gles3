@@ -253,7 +253,27 @@ bool load_gl(T& fn, const char* name) {
   return true;
 }
 
+template <typename T, size_t N> struct UniformCache {
+  std::array<T, N> value{};
+  bool valid = false;
+  bool changed(const T* data) {
+    if (valid && std::memcmp(value.data(), data, sizeof(T) * N) == 0) return false;
+    std::memcpy(value.data(), data, sizeof(T) * N);
+    valid = true;
+    return true;
+  }
+};
+
 struct CachedProgram {
+  UniformCache<GLint, 16> tevReg, konst;
+  UniformCache<GLint, 2> alphaRef;
+  UniformCache<GLint, 3> fogColor;
+  UniformCache<float, 3> fogParams;
+  UniformCache<float, 8> matColor, ambColor;
+  UniformCache<float, 96> texRows;
+  UniformCache<float, 256> postMatrix;
+  UniformCache<float, 24> lightPos, lightDir, lightCosAtt, lightDistAtt;
+  UniformCache<float, 32> lightColor;
   GLuint program = 0;
   bool failed = false;
   GLint u_mvp = -1;
@@ -368,6 +388,10 @@ struct DirectState {
   GLuint boundFbo = ~GLuint(0);
   int curColorMask = -1, curDepthTest = -1, curDepthFunc = -1, curDepthMask = -1;
   int curBlendMode = -1, curBlendSrc = -1, curBlendDst = -1, curCullMode = -1;
+  std::array<GLint, 4> curVp{}, curScissor{};
+  std::array<GLfloat, 2> curDepthRange{};
+  bool hasVp = false, hasDepthRange = false, hasScissor = false;
+  int curScissorEnabled = -1;
   GLuint boundProgram = 0;
   int maxEnabledAttribs = 0;
 
@@ -422,7 +446,7 @@ uint32_t scaled_size(uint32_t size) {
   return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
 }
 
-constexpr uint32_t kDiskCacheVersion = 4;
+constexpr uint32_t kDiskCacheVersion = 5;
 
 std::string disk_cache_path() {
   return std::string(g_config.cachePath ? g_config.cachePath : "/tmp") + "/gx_gles_progs.bin";
@@ -488,6 +512,8 @@ void invalidate_texture_bindings() { g_st.boundTex.fill(~GLuint(0)); g_st.active
 void reset_gl_state_cache() {
   invalidate_texture_bindings();
   g_st.boundFbo = ~GLuint(0);
+  g_st.hasVp = g_st.hasDepthRange = g_st.hasScissor = false;
+  g_st.curScissorEnabled = -1;
   g_st.curColorMask = g_st.curDepthTest = g_st.curDepthFunc = g_st.curDepthMask = -1;
   g_st.curBlendMode = g_st.curBlendSrc = g_st.curBlendDst = g_st.curCullMode = -1;
 }
@@ -1709,7 +1735,9 @@ void end_offscreen() noexcept {
 
 void copy_tex(const void* dest, bool clear) noexcept {
   if (!g_st.initialized) return;
-  reset_gl_state_cache();
+  g_st.boundFbo = ~GLuint(0);
+  g_st.curScissorEnabled = -1;
+  if (clear) g_st.curColorMask = g_st.curDepthMask = -1;
   const auto t0 = std::chrono::steady_clock::now();
   const auto& srcTarget = active_target();
   auto& g = g_st.gl;
@@ -1736,6 +1764,7 @@ void copy_tex(const void* dest, bool clear) noexcept {
     }
   }
   g.BindFramebuffer(kGL_FRAMEBUFFER, srcTarget.fbo);
+  g_st.boundFbo = srcTarget.fbo;
   if (clear) {
     g.Disable(kGL_SCISSOR_TEST);
     g.ColorMask(kGL_TRUE, kGL_TRUE, kGL_TRUE, kGL_TRUE);
@@ -1898,6 +1927,8 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     inVertexStride += a.directAdv;
   }
   if (inVertexStride * vtxCount > vtxBytes) return;
+  const bool drawArrays = !indices && (prim == GX_TRIANGLES || prim == GX_TRIANGLESTRIP ||
+      prim == GX_TRIANGLEFAN || prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS);
   size_t drawIndexCount = indices ? indexCount :
       (prim == GX_LINES || prim == GX_LINESTRIP) ? (vtxCount >= 2 ? vtxCount : 0) :
       (prim == GX_POINTS || prim == GX_TRIANGLES) ? vtxCount :
@@ -1908,7 +1939,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     uint16_t idx; std::memcpy(&idx, indices + i * 2, 2);
     if (idx >= vtxCount) return;
   }
-  const size_t vBytes = outStride * vtxCount, iBytes = drawIndexCount * sizeof(uint16_t);
+  const size_t vBytes = outStride * vtxCount, iBytes = drawArrays ? 0 : drawIndexCount * sizeof(uint16_t);
   auto& g = g_st.gl;
   // Recreate a slot on overflow: old GPU commands retain the deleted buffer's storage.
   const auto reserve = [&](GLenum target, size_t bytes, size_t& offset, size_t& capacity,
@@ -1932,11 +1963,55 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   };
   const auto slot = g_st.ringIdx;
   if (!reserve(kGL_ARRAY_BUFFER, vBytes, g_st.vboOffset, g_st.vboCapacity, g_st.ringVboCapacity[slot], g_st.vbos[slot], g_st.ringVboPtr[slot]) ||
-      !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot])) return;
+      (!drawArrays && !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot]))) return;
   const size_t vOff = g_st.vboOffset, iOff = g_st.iboOffset;
-  g_st.scratchVtx.resize(vBytes); g_st.scratchIdx.resize(drawIndexCount);
+  g_st.scratchVtx.resize(vBytes); if (!drawArrays) g_st.scratchIdx.resize(drawIndexCount);
   uint8_t* vertices = g_st.scratchVtx.data();
   uint16_t* outIdx = g_st.scratchIdx.data();
+  struct FastAttr { const ActiveAttr* attr = nullptr; size_t input = 0; };
+  FastAttr pn, pos, nrm, tex0, tex1;
+  bool fast = true;
+  size_t inputOffset = 0;
+  for (size_t n = 0; n < numActive; ++n) {
+    const auto& a = activeAttrs[n];
+    FastAttr* f = nullptr;
+    if (a.kind == PnMtx && a.desc == GX_DIRECT) f = &pn;
+    else if (a.kind == Pos && a.desc == GX_INDEX16 && a.comps == 3 &&
+             (a.compType == GX_F32 || a.compType == GX_S16) && a.arrData) f = &pos;
+    else if (a.kind == Nrm && a.desc == GX_INDEX16 && a.extraSkip == 0 &&
+             vfmt.attrs[GX_VA_NRM].cnt == GX_NRM_XYZ && a.arrData &&
+             (a.compType == GX_F32 || a.compType == GX_S16 || a.compType == GX_S8)) f = &nrm;
+    else if (a.kind == Tex && a.desc == GX_INDEX16 && a.comps == 2 && a.arrData &&
+             (a.compType == GX_F32 || a.compType == GX_S16)) {
+      if (hasTex[0] && a.outOffset == outOff[static_cast<size_t>(::gx::vtx::Attribute::Tex0)]) f = &tex0;
+      else if (hasTex[1] && a.outOffset == outOff[static_cast<size_t>(::gx::vtx::Attribute::Tex0) + 1]) f = &tex1;
+    }
+    if (!f) fast = false;
+    else *f = {&a, inputOffset};
+    inputOffset += a.directAdv;
+  }
+  if (fast && pos.attr) {
+    const auto unpack = [](const FastAttr& f, const uint8_t* input, uint8_t* output) {
+      const auto& a = *f.attr;
+      const uint8_t* src = a.arrData + size_t(read_u16(input + f.input, false)) * a.arrStride;
+      if (a.compType == GX_F32 && a.le) std::memcpy(output + a.outOffset, src, a.comps * sizeof(float));
+      else {
+        float vals[3]{};
+        for (int c = 0; c < a.comps; ++c)
+          vals[c] = read_comp(src + c * a.compBytes, static_cast<GXCompType>(a.compType), a.scale, a.le);
+        std::memcpy(output + a.outOffset, vals, a.comps * sizeof(float));
+      }
+    };
+    for (uint32_t v = 0; v < vtxCount; ++v) {
+      const uint8_t* input = vtxData + v * inVertexStride;
+      uint8_t* output = vertices + v * outStride;
+      if (pn.attr) output[pn.attr->outOffset] = input[pn.input] / 3;
+      unpack(pos, input, output);
+      if (nrm.attr) unpack(nrm, input, output);
+      if (tex0.attr) unpack(tex0, input, output);
+      if (tex1.attr) unpack(tex1, input, output);
+    }
+  } else {
   const uint8_t* ptr = vtxData;
   for (uint32_t v = 0; v < vtxCount; ++v) {
     uint8_t* dst = vertices + v * outStride;
@@ -1961,8 +2036,10 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       }
     }
   }
+  }
   size_t k = 0;
   if (indices) std::memcpy(outIdx, indices, iBytes);
+  else if (drawArrays) {}
   else if (prim == GX_TRIANGLES || prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS)
     for (uint32_t i = 0; i < vtxCount; ++i) outIdx[k++] = i;
   else if (prim == GX_TRIANGLESTRIP) for (uint32_t i = 2; i < vtxCount; ++i) {
@@ -2031,6 +2108,8 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   // 4. Build gx::vtx::XFState
   ::gx::vtx::XFState xf{};
   xf.skinningEnabled = hasPnMtx;
+  xf.fragmentProjective = true;
+  xf.usePerCoordPostMtx = true;
   xf.texgen.count = std::min<uint8_t>(g_gxState.numTexGens, 8);
   for (uint8_t i = 0; i < xf.texgen.count; ++i) {
     const auto& tcg = g_gxState.tcgs[i];
@@ -2060,10 +2139,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     } else {
       e.matrix = ::gx::vtx::TexGenMatrix::MTX2x4;
     }
+    xf.postMtxInfo[i].normalize = tcg.normalize;
     if (tcg.postMtx != GX_PTIDENTITY && tcg.postMtx >= GX_PTTEXMTX0 && tcg.postMtx <= GX_PTTEXMTX19) {
       anyPostMtx = true;
-      xf.postMtxInfo[i].index = static_cast<uint8_t>((tcg.postMtx - GX_PTTEXMTX0));
-      xf.postMtxInfo[i].normalize = tcg.normalize;
+      xf.postMtxInfo[i].enabled = true;
+      xf.postMtxInfo[i].index = static_cast<uint8_t>(tcg.postMtx - GX_PTTEXMTX0);
     }
   }
   xf.dualColor.enabled = anyPostMtx;
@@ -2092,6 +2172,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   // 5. Build gx::TevState
   ::gx::TevState tev{};
   tev.texCoordCount = xf.texgen.count;
+  for (uint8_t i = 0; i < xf.texgen.count; ++i) {
+    const auto& tcg = g_gxState.tcgs[i];
+    if (tcg.mtx != GX_IDENTITY && tcg.type == GX_TG_MTX3x4)
+      tev.texCoordProjMask |= static_cast<uint8_t>(1u << i);
+  }
   tev.stages.resize(nTev);
   for (uint8_t i = 0; i < nTev; ++i) {
     const auto& src = g_gxState.tevStages[i];
@@ -2191,13 +2276,16 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       if (tcg.mtx >= GX_TEXMTX0 && tcg.mtx <= GX_TEXMTX9) {
         const auto* mf = reinterpret_cast<const float*>(&g_gxState.texMtxs[(tcg.mtx - GX_TEXMTX0) / 3]);
         for (int k = 0; k < 12; ++k) rows[i * 12 + k] = mf[k];
+      } else if (static_cast<uint32_t>(tcg.mtx) >= GX_PNMTX0 && static_cast<uint32_t>(tcg.mtx) <= GX_PNMTX9) {
+        const auto* mf = reinterpret_cast<const float*>(&g_gxState.pnMtx[(tcg.mtx - GX_PNMTX0) / 3].pos);
+        for (int k = 0; k < 12; ++k) rows[i * 12 + k] = mf[k];
       } else {
         rows[(i * 3 + 0) * 4 + 0] = 1.f;
         rows[(i * 3 + 1) * 4 + 1] = 1.f;
         rows[(i * 3 + 2) * 4 + 2] = 1.f;
       }
     }
-    g.Uniform4fv(prog.u_texRows, 24, rows.data());
+    if (prog.texRows.changed(rows.data())) g.Uniform4fv(prog.u_texRows, 24, rows.data());
   }
 
   if (prog.u_postMatrix >= 0 && anyPostMtx) {
@@ -2206,7 +2294,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       const auto* mf = reinterpret_cast<const float*>(&g_gxState.ptTexMtxs[i]);
       for (int k = 0; k < 12; ++k) pm[i * 12 + k] = mf[k];
     }
-    g.Uniform4fv(prog.u_postMatrix, 64, pm.data());
+    if (prog.postMatrix.changed(pm.data())) g.Uniform4fv(prog.u_postMatrix, 64, pm.data());
   }
 
   if (prog.u_matColor >= 0) {
@@ -2216,13 +2304,13 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
         g_gxState.colorChannelState[1].matColor.x(), g_gxState.colorChannelState[1].matColor.y(),
         g_gxState.colorChannelState[1].matColor.z(), g_gxState.colorChannelState[3].matColor.w(),
     };
-    g.Uniform4fv(prog.u_matColor, 2, mc);
+    if (prog.matColor.changed(mc)) g.Uniform4fv(prog.u_matColor, 2, mc);
   }
   if (prog.u_ambColor >= 0) {
     const auto& a = g_gxState.colorChannelState;
     const float colors[8] = {a[0].ambColor.x(), a[0].ambColor.y(), a[0].ambColor.z(), a[2].ambColor.w(),
                              a[1].ambColor.x(), a[1].ambColor.y(), a[1].ambColor.z(), a[3].ambColor.w()};
-    g.Uniform4fv(prog.u_ambColor, 2, colors);
+    if (prog.ambColor.changed(colors)) g.Uniform4fv(prog.u_ambColor, 2, colors);
   }
   if (prog.u_lightPos >= 0 || prog.u_lightDir >= 0 || prog.u_lightColor >= 0 ||
       prog.u_lightCosAtt >= 0 || prog.u_lightDistAtt >= 0) {
@@ -2235,11 +2323,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       }
       for (int j = 0; j < 4; ++j) color[i * 4 + j] = light.color[j];
     }
-    if (prog.u_lightPos >= 0) g.Uniform3fv(prog.u_lightPos, 8, pos);
-    if (prog.u_lightDir >= 0) g.Uniform3fv(prog.u_lightDir, 8, dir);
-    if (prog.u_lightColor >= 0) g.Uniform4fv(prog.u_lightColor, 8, color);
-    if (prog.u_lightCosAtt >= 0) g.Uniform3fv(prog.u_lightCosAtt, 8, cosAtt);
-    if (prog.u_lightDistAtt >= 0) g.Uniform3fv(prog.u_lightDistAtt, 8, distAtt);
+    if (prog.u_lightPos >= 0 && prog.lightPos.changed(pos)) g.Uniform3fv(prog.u_lightPos, 8, pos);
+    if (prog.u_lightDir >= 0 && prog.lightDir.changed(dir)) g.Uniform3fv(prog.u_lightDir, 8, dir);
+    if (prog.u_lightColor >= 0 && prog.lightColor.changed(color)) g.Uniform4fv(prog.u_lightColor, 8, color);
+    if (prog.u_lightCosAtt >= 0 && prog.lightCosAtt.changed(cosAtt)) g.Uniform3fv(prog.u_lightCosAtt, 8, cosAtt);
+    if (prog.u_lightDistAtt >= 0 && prog.lightDistAtt.changed(distAtt)) g.Uniform3fv(prog.u_lightDistAtt, 8, distAtt);
   }
   if (prog.u_tevReg >= 0) {
     GLint regs[16];
@@ -2250,7 +2338,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       regs[i * 4 + 2] = static_cast<GLint>(std::lround(c.z() * 255.0f));
       regs[i * 4 + 3] = static_cast<GLint>(std::lround(c.w() * 255.0f));
     }
-    g.Uniform4iv(prog.u_tevReg, 4, regs);
+    if (prog.tevReg.changed(regs)) g.Uniform4iv(prog.u_tevReg, 4, regs);
   }
   if (prog.u_konst >= 0) {
     GLint ks[16];
@@ -2261,20 +2349,22 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       ks[i * 4 + 2] = static_cast<GLint>(std::lround(c.z() * 255.0f));
       ks[i * 4 + 3] = static_cast<GLint>(std::lround(c.w() * 255.0f));
     }
-    g.Uniform4iv(prog.u_konst, 4, ks);
+    if (prog.konst.changed(ks)) g.Uniform4iv(prog.u_konst, 4, ks);
   }
   if (prog.u_alphaRef >= 0) {
-    g.Uniform2i(prog.u_alphaRef, static_cast<GLint>(g_gxState.alphaCompare.ref0),
-                static_cast<GLint>(g_gxState.alphaCompare.ref1));
+    const GLint refs[2] = {static_cast<GLint>(g_gxState.alphaCompare.ref0), static_cast<GLint>(g_gxState.alphaCompare.ref1)};
+    if (prog.alphaRef.changed(refs)) g.Uniform2i(prog.u_alphaRef, refs[0], refs[1]);
   }
   if (prog.u_fogParams >= 0 && map_fog(g_gxState.fog.type) != ::gx::FogType::None) {
-    g.Uniform3f(prog.u_fogParams, g_gxState.fog.a, g_gxState.fog.b, g_gxState.fog.c);
+    const float fog[3] = {g_gxState.fog.a, g_gxState.fog.b, g_gxState.fog.c};
+    if (prog.fogParams.changed(fog)) g.Uniform3f(prog.u_fogParams, fog[0], fog[1], fog[2]);
   }
   if (prog.u_fogColor >= 0 && map_fog(g_gxState.fog.type) != ::gx::FogType::None) {
     const auto& fc = g_gxState.fog.color;
-    g.Uniform3i(prog.u_fogColor, static_cast<GLint>(std::lround(fc.x() * 255.0f)),
-                static_cast<GLint>(std::lround(fc.y() * 255.0f)),
-                static_cast<GLint>(std::lround(fc.z() * 255.0f)));
+    const GLint color[3] = {static_cast<GLint>(std::lround(fc.x() * 255.0f)),
+                            static_cast<GLint>(std::lround(fc.y() * 255.0f)),
+                            static_cast<GLint>(std::lround(fc.z() * 255.0f))};
+    if (prog.fogColor.changed(color)) g.Uniform3i(prog.u_fogColor, color[0], color[1], color[2]);
   }
 
   // Bind textures
@@ -2288,15 +2378,27 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   // 8. Apply fixed-function GLES state
   const auto& vp = g_gxState.renderViewport;
   const GLint vpY = static_cast<GLint>(tgt.height) - static_cast<GLint>(std::round(vp.top + vp.height));
-  g.Viewport(static_cast<GLint>(std::round(vp.left)), vpY,
-             std::max<GLsizei>(1, static_cast<GLsizei>(std::round(vp.width))),
-             std::max<GLsizei>(1, static_cast<GLsizei>(std::round(vp.height))));
-  g.DepthRangef(std::clamp(vp.znear, 0.f, 1.f), std::clamp(vp.zfar, 0.f, 1.f));
+  const std::array<GLint, 4> viewport{static_cast<GLint>(std::round(vp.left)), vpY,
+      std::max<GLsizei>(1, static_cast<GLsizei>(std::round(vp.width))),
+      std::max<GLsizei>(1, static_cast<GLsizei>(std::round(vp.height)))};
+  if (!g_st.hasVp || g_st.curVp != viewport) {
+    g.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    g_st.curVp = viewport; g_st.hasVp = true;
+  }
+  const std::array<GLfloat, 2> depthRange{std::clamp(vp.znear, 0.f, 1.f), std::clamp(vp.zfar, 0.f, 1.f)};
+  if (!g_st.hasDepthRange || std::memcmp(g_st.curDepthRange.data(), depthRange.data(), sizeof(depthRange)) != 0) {
+    g.DepthRangef(depthRange[0], depthRange[1]);
+    g_st.curDepthRange = depthRange; g_st.hasDepthRange = true;
+  }
 
   const auto& sc = g_gxState.renderScissor;
-  g.Enable(kGL_SCISSOR_TEST);
+  if (g_st.curScissorEnabled != 1) { g.Enable(kGL_SCISSOR_TEST); g_st.curScissorEnabled = 1; }
   const GLint scY = static_cast<GLint>(tgt.height) - (sc.y + sc.height);
-  g.Scissor(sc.x, scY, std::max<GLsizei>(0, sc.width), std::max<GLsizei>(0, sc.height));
+  const std::array<GLint, 4> scissor{sc.x, scY, std::max<GLsizei>(0, sc.width), std::max<GLsizei>(0, sc.height)};
+  if (!g_st.hasScissor || g_st.curScissor != scissor) {
+    g.Scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+    g_st.curScissor = scissor; g_st.hasScissor = true;
+  }
 
   const int colorMask = (g_gxState.colorUpdate ? 1 : 0) | (g_gxState.alphaUpdate ? 2 : 0);
   if (g_st.curColorMask != colorMask) {
@@ -2346,14 +2448,16 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   g_st.accVboBytes += vBytes + iBytes;
   if (g_st.persistent) {
     std::memcpy(g_st.ringVboPtr[slot] + vOff, vertices, vBytes);
-    std::memcpy(g_st.ringIboPtr[slot] + iOff, outIdx, iBytes);
+    if (!drawArrays) std::memcpy(g_st.ringIboPtr[slot] + iOff, outIdx, iBytes);
   } else {
     if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, vOff, vBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
       std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
     } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
-    if (void* ip = g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
-      std::memcpy(ip, outIdx, iBytes); g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
-    } else g.BufferSubData(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, outIdx);
+    if (!drawArrays) {
+      if (void* ip = g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
+        std::memcpy(ip, outIdx, iBytes); g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+      } else g.BufferSubData(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, outIdx);
+    }
   }
   const auto tAfterMap = std::chrono::steady_clock::now();
   g_st.accMapMs += std::chrono::duration<double, std::milli>(tAfterMap - tAfterShd).count();
@@ -2371,9 +2475,12 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   g_st.maxEnabledAttribs = loc;
 
   const GLenum glMode = prim == GX_LINES ? kGL_LINES : prim == GX_LINESTRIP ? kGL_LINE_STRIP :
-                        prim == GX_POINTS ? kGL_POINTS : kGL_TRIANGLES;
-  g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
-                 reinterpret_cast<const void*>(iOff));
+                        prim == GX_POINTS ? kGL_POINTS :
+                        drawArrays && prim == GX_TRIANGLESTRIP ? 0x0005 :
+                        drawArrays && prim == GX_TRIANGLEFAN ? 0x0006 : kGL_TRIANGLES;
+  if (drawArrays) g.DrawArrays(glMode, 0, vtxCount);
+  else g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
+                      reinterpret_cast<const void*>(iOff));
   g_st.vboOffset = vOff + ((vBytes + 15u) & ~size_t(15u));
   g_st.iboOffset = iOff + ((iBytes + 15u) & ~size_t(15u));
   g_st.accGlDrwMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tAfterMap).count();
