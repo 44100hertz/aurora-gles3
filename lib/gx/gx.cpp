@@ -236,8 +236,18 @@ void update() noexcept {
   }
 }
 
+static Vec2<uint32_t> render_target_size() noexcept {
+  if (gles_direct::enabled()) {
+    uint32_t width, height;
+    gles_direct::get_render_target_size(width, height);
+    return {width, height};
+  }
+  return gfx::get_render_target_size();
+}
+
 Vec2<uint32_t> logical_fb_size() noexcept {
-  return gfx::is_offscreen() ? gfx::get_render_target_size() : vi::configured_fb_size();
+  const bool offscreen = gles_direct::enabled() ? gles_direct::is_offscreen() : gfx::is_offscreen();
+  return offscreen ? render_target_size() : vi::configured_fb_size();
 }
 
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
@@ -246,7 +256,7 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
   }
 
   const auto [logicalFbWidth, logicalFbHeight] = logical_fb_size();
-  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
+  const auto [targetWidth, targetHeight] = render_target_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return logicalViewport;
   }
@@ -269,7 +279,7 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept 
   }
 
   const auto [logicalFbWidth, logicalFbHeight] = logical_fb_size();
-  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
+  const auto [targetWidth, targetHeight] = render_target_size();
   if (logicalFbWidth == 0 || logicalFbHeight == 0 || targetWidth == 0 || targetHeight == 0) {
     return logicalScissor;
   }

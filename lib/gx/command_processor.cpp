@@ -729,12 +729,18 @@ void handle_aurora(ByteReader& reader) noexcept {
     } else {
       gfx::begin_offscreen(width, height);
     }
+    g_gxState.dirty |= DirtyUniform;
+    set_render_viewport(map_logical_viewport(g_gxState.logicalViewport));
+    set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
     if (gles_direct::enabled()) {
       gles_direct::end_offscreen();
     } else {
       gfx::end_offscreen();
     }
+    g_gxState.dirty |= DirtyUniform;
+    set_render_viewport(map_logical_viewport(g_gxState.logicalViewport));
+    set_render_scissor(map_logical_scissor(g_gxState.logicalScissor));
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
     const u32 id = reader.read<u32>();
     if (gles_direct::enabled()) {

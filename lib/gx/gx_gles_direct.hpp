@@ -23,6 +23,7 @@ void end_offscreen() noexcept;
 void evict_texture(uint32_t texObjId) noexcept;
 void evict_copy_texture(const void* dest) noexcept;
 void invalidate_textures() noexcept;
+bool is_offscreen() noexcept;
 void get_render_target_size(uint32_t& width, uint32_t& height) noexcept;
 
 } // namespace aurora::gx::gles_direct

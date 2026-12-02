@@ -46,6 +46,7 @@ void end_offscreen() noexcept {}
 void evict_texture(uint32_t) noexcept {}
 void evict_copy_texture(const void*) noexcept {}
 void invalidate_textures() noexcept {}
+bool is_offscreen() noexcept { return false; }
 void get_render_target_size(uint32_t& w, uint32_t& h) noexcept { w = 0; h = 0; }
 
 #else
@@ -154,6 +155,7 @@ constexpr GLenum kGL_VERSION = 0x1F02;
 
 struct GLProcs {
   const unsigned char* (*GetString)(GLenum) = nullptr;
+  void (*GetIntegerv)(GLenum, GLint*) = nullptr;
   GLenum (*GetError)() = nullptr;
   void (*Enable)(GLenum) = nullptr;
   void (*Disable)(GLenum) = nullptr;
@@ -209,6 +211,7 @@ struct GLProcs {
   void (*Uniform3i)(GLint, GLint, GLint, GLint) = nullptr;
   void (*Uniform4iv)(GLint, GLsizei, const GLint*) = nullptr;
   void (*Uniform3f)(GLint, GLfloat, GLfloat, GLfloat) = nullptr;
+  void (*Uniform3fv)(GLint, GLsizei, const GLfloat*) = nullptr;
   void (*Uniform4fv)(GLint, GLsizei, const GLfloat*) = nullptr;
   void (*Uniform1fv)(GLint, GLsizei, const GLfloat*) = nullptr;
   void (*UniformMatrix3fv)(GLint, GLsizei, GLboolean, const GLfloat*) = nullptr;
@@ -250,6 +253,8 @@ struct CachedProgram {
   GLuint program = 0;
   bool failed = false;
   GLint u_mvp = -1;
+  GLint u_modelView = -1, u_ambColor = -1;
+  GLint u_lightPos = -1, u_lightDir = -1, u_lightColor = -1, u_lightCosAtt = -1, u_lightDistAtt = -1;
   GLint u_posPalette = -1;
   GLint u_nrmMtx = -1;
   GLint u_nrmPalette = -1;
@@ -313,6 +318,7 @@ struct DirectState {
   SDL_Window* window = nullptr;
   SDL_GLContext ctx = nullptr;
   bool initialized = false;
+  GLuint maxTextureSize = 4096;
   uint32_t winWidth = 960;
   uint32_t winHeight = 544;
   float scale = 0.667f;
@@ -401,7 +407,7 @@ uint32_t scaled_size(uint32_t size) {
   return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
 }
 
-constexpr uint32_t kDiskCacheVersion = 2;
+constexpr uint32_t kDiskCacheVersion = 3;
 
 std::string disk_cache_path() {
   return std::string(g_config.cachePath ? g_config.cachePath : "/tmp") + "/gx_gles_progs.bin";
@@ -492,6 +498,7 @@ void apply_sampler(T& cache, const O& obj) {
 bool load_all_procs(GLProcs& g) {
   bool ok = true;
   ok &= load_gl(g.GetString, "glGetString");
+  ok &= load_gl(g.GetIntegerv, "glGetIntegerv");
   ok &= load_gl(g.GetError, "glGetError");
   ok &= load_gl(g.Enable, "glEnable");
   ok &= load_gl(g.Disable, "glDisable");
@@ -543,6 +550,7 @@ bool load_all_procs(GLProcs& g) {
   ok &= load_gl(g.Uniform3i, "glUniform3i");
   ok &= load_gl(g.Uniform4iv, "glUniform4iv");
   ok &= load_gl(g.Uniform3f, "glUniform3f");
+  ok &= load_gl(g.Uniform3fv, "glUniform3fv");
   ok &= load_gl(g.Uniform4fv, "glUniform4fv");
   ok &= load_gl(g.Uniform1fv, "glUniform1fv");
   ok &= load_gl(g.UniformMatrix3fv, "glUniformMatrix3fv");
@@ -960,6 +968,15 @@ GLint map_gl_filter(GXTexFilter f) noexcept {
 // ---- Texture lookup / decode via gx-gles ----
 GLuint resolve_texture(GXTexMapID id) {
   const auto& obj = g_gxState.loadedTextures[id];
+  const auto fallback = [&](const char* reason) {
+    static unsigned warnings = 0;
+    if (warnings < 10) {
+      ++warnings;
+      Log.warn("GLES texture fallback ({}): format={} width={} height={} texObjId={}", reason,
+               static_cast<unsigned>(obj.format()), obj.width(), obj.height(), obj.texObjId);
+    }
+    return g_st.whiteTex;
+  };
   if (obj.width() == 0 || obj.height() == 0) {
     return g_st.whiteTex;
   }
@@ -1011,15 +1028,14 @@ GLuint resolve_texture(GXTexMapID id) {
   case GX_TF_C14X2: fmt = td::Format::CI14X2; break;
   default: okFmt = false; break;
   }
-  if (!okFmt || obj.width() > 1024 || obj.height() > 1024) {
-    return g_st.whiteTex;
-  }
+  if (!okFmt) return fallback("unsupported format");
+  if (obj.width() > g_st.maxTextureSize || obj.height() > g_st.maxTextureSize) return fallback("oversized");
 
   td::Tlut tlutData;
   const td::Tlut* tlutPtr = nullptr;
   if (isPal) {
     if (!tlutObj || !tlutObj->data || tlutObj->numEntries == 0) {
-      return g_st.whiteTex;
+      return fallback("missing TLUT");
     }
     switch (tlutObj->format) {
     case GX_TL_IA8: tlutData.format = td::TlutFormat::IA8; break;
@@ -1036,7 +1052,7 @@ GLuint resolve_texture(GXTexMapID id) {
   const size_t encSize = td::EncodedSize(fmt, obj.width(), obj.height());
   td::Image img;
   if (!td::Decode(fmt, obj.width(), obj.height(), static_cast<const uint8_t*>(obj.data), encSize, img, tlutPtr)) {
-    return g_st.whiteTex;
+    return fallback("decode failure");
   }
   if (copyIntensityToAlpha) {
     for (size_t i = 0; i < img.rgba.size(); i += 4) {
@@ -1148,6 +1164,13 @@ CachedProgram& get_or_compile_program(uint64_t key, const ::gx::vtx::VertexForma
         g_st.accProgMiss++;
         g_st.frameProgMiss++;
         entry.u_mvp = g.GetUniformLocation(prog, "u_modelViewProjection");
+        entry.u_modelView = g.GetUniformLocation(prog, "u_modelView");
+        entry.u_ambColor = g.GetUniformLocation(prog, "u_ambColor");
+        entry.u_lightPos = g.GetUniformLocation(prog, "u_lightPos");
+        entry.u_lightDir = g.GetUniformLocation(prog, "u_lightDir");
+        entry.u_lightColor = g.GetUniformLocation(prog, "u_lightColor");
+        entry.u_lightCosAtt = g.GetUniformLocation(prog, "u_lightCosAtt");
+        entry.u_lightDistAtt = g.GetUniformLocation(prog, "u_lightDistAtt");
         entry.u_posPalette = g.GetUniformLocation(prog, "u_positionPalette");
         entry.u_nrmMtx = g.GetUniformLocation(prog, "u_normalMatrix");
         entry.u_nrmPalette = g.GetUniformLocation(prog, "u_normalPalette");
@@ -1270,6 +1293,9 @@ bool initialize(SDL_Window* window) noexcept {
   }
 
   auto& g = g_st.gl;
+  GLint maxTex = 0;
+  g.GetIntegerv(0x0D33 /* GL_MAX_TEXTURE_SIZE */, &maxTex);
+  g_st.maxTextureSize = static_cast<GLuint>(std::max(maxTex, 4096));
   g.GetProgramBinary = reinterpret_cast<decltype(g.GetProgramBinary)>(SDL_GL_GetProcAddress("glGetProgramBinary"));
   g.ProgramBinary = reinterpret_cast<decltype(g.ProgramBinary)>(SDL_GL_GetProcAddress("glProgramBinary"));
   g.ProgramParameteri = reinterpret_cast<decltype(g.ProgramParameteri)>(SDL_GL_GetProcAddress("glProgramParameteri"));
@@ -1644,6 +1670,8 @@ void invalidate_textures() noexcept {
   g_st.textures.clear();
 }
 
+bool is_offscreen() noexcept { return g_st.initialized && g_st.inOffscreen; }
+
 void get_render_target_size(uint32_t& width, uint32_t& height) noexcept {
   const auto& tgt = active_target();
   width = tgt.width ? tgt.width : g_st.winWidth;
@@ -1839,13 +1867,12 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   XXH64_reset(&hash, 0);
   const auto addKey = [&](const auto& value) { XXH64_update(&hash, &value, sizeof(value)); };
   addKey(posComps); addKey(hasNrm); addKey(hasClr0); addKey(hasClr1); addKey(hasPnMtx);
-  // Lighting is currently disabled in the generated shader; keep its configuration in
-  // the key so enabling it later cannot reuse programs built for another channel setup.
   addKey(g_gxState.numChans);
-  addKey(g_gxState.colorChannelConfig);
   for (int i = 0; i < 4; ++i) {
-    const bool fromVertex = g_gxState.colorChannelConfig[i].matSrc == GX_SRC_VTX;
-    addKey(fromVertex);
+    const auto& c = g_gxState.colorChannelConfig[i];
+    addKey(c.lightingEnabled); addKey(c.matSrc); addKey(c.ambSrc); addKey(c.diffFn); addKey(c.attnFn);
+    const auto mask = g_gxState.colorChannelState[i].lightMask.to_ulong();
+    addKey(mask);
   }
   for (int i = 0; i < 8; ++i) { addKey(hasTex[i]); addKey(texComps[i]); }
   const uint8_t texGenCount = std::min<uint8_t>(g_gxState.numTexGens, 8);
@@ -1927,14 +1954,26 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
   xf.dualColor.enabled = anyPostMtx;
 
-  // Keep lighting off in shader key (gx-gles lighting.cpp bakes dynamic floats as literals,
-  // which causes per-frame shader recompilation); pass material colors via u_matColor[2] instead.
-  xf.lighting = {};
+  xf.lighting.useUniforms = true;
   xf.lighting.useChannelMatSrc = true;
-  xf.lighting.color0.colorMaterialFromVertex = g_gxState.colorChannelConfig[0].matSrc == GX_SRC_VTX;
-  xf.lighting.color0.alphaMaterialFromVertex = g_gxState.colorChannelConfig[2].matSrc == GX_SRC_VTX;
-  xf.lighting.color1.colorMaterialFromVertex = g_gxState.colorChannelConfig[1].matSrc == GX_SRC_VTX;
-  xf.lighting.color1.alphaMaterialFromVertex = g_gxState.colorChannelConfig[3].matSrc == GX_SRC_VTX;
+  xf.lighting.lightCount = 8;
+  for (int i = 0; i < 4; ++i) {
+    const auto& c = g_gxState.colorChannelConfig[i];
+    auto& dst = (i & 1) ? xf.lighting.color1 : xf.lighting.color0;
+    const auto ambient = c.ambSrc == GX_SRC_VTX ? ::gx::vtx::AmbientSelect::Vertex : ::gx::vtx::AmbientSelect::Register;
+    const auto diffuse = c.diffFn == GX_DF_NONE ? ::gx::vtx::DiffuseSelect::None :
+                         c.diffFn == GX_DF_SIGN ? ::gx::vtx::DiffuseSelect::Sign : ::gx::vtx::DiffuseSelect::Clamp;
+    const auto attenuation = c.attnFn == GX_AF_SPEC ? ::gx::vtx::AttenuationSelect::Spec :
+                             c.attnFn == GX_AF_SPOT ? ::gx::vtx::AttenuationSelect::Spot : ::gx::vtx::AttenuationSelect::None;
+    const auto mask = static_cast<uint8_t>(g_gxState.colorChannelState[i].lightMask.to_ulong());
+    if (i < 2) {
+      dst.colorEnabled = c.lightingEnabled; dst.colorMaterialFromVertex = c.matSrc == GX_SRC_VTX;
+      dst.colorAmbient = ambient; dst.colorLightMask = mask; dst.colorDiffuse = diffuse; dst.colorAttenuation = attenuation;
+    } else {
+      dst.alphaEnabled = c.lightingEnabled; dst.alphaMaterialFromVertex = c.matSrc == GX_SRC_VTX;
+      dst.alphaAmbient = ambient; dst.alphaLightMask = mask; dst.alphaDiffuse = diffuse; dst.alphaAttenuation = attenuation;
+    }
+  }
 
   // 5. Build gx::TevState
   ::gx::TevState tev{};
@@ -2014,6 +2053,12 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     const uint32_t cur = std::min<uint32_t>(g_gxState.currentPnMtx, 9);
     float mv[16], mvp[16];
     mat3x4_to_mat4(g_gxState.pnMtx[cur].pos, mv);
+    if (prog.u_modelView >= 0) {
+      float mvT[16];
+      std::memcpy(mvT, mv, sizeof(mvT));
+      transpose_matrices(mvT, 4);
+      g.UniformMatrix4fv(prog.u_modelView, 1, kGL_FALSE, mvT);
+    }
     mat4_mul(glProj, mv, mvp);
     transpose_matrices(mvp, 4);
     if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, mvp);
@@ -2058,6 +2103,29 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
         g_gxState.colorChannelState[1].matColor.z(), g_gxState.colorChannelState[3].matColor.w(),
     };
     g.Uniform4fv(prog.u_matColor, 2, mc);
+  }
+  if (prog.u_ambColor >= 0) {
+    const auto& a = g_gxState.colorChannelState;
+    const float colors[8] = {a[0].ambColor.x(), a[0].ambColor.y(), a[0].ambColor.z(), a[2].ambColor.w(),
+                             a[1].ambColor.x(), a[1].ambColor.y(), a[1].ambColor.z(), a[3].ambColor.w()};
+    g.Uniform4fv(prog.u_ambColor, 2, colors);
+  }
+  if (prog.u_lightPos >= 0 || prog.u_lightDir >= 0 || prog.u_lightColor >= 0 ||
+      prog.u_lightCosAtt >= 0 || prog.u_lightDistAtt >= 0) {
+    float pos[24], dir[24], color[32], cosAtt[24], distAtt[24];
+    for (int i = 0; i < 8; ++i) {
+      const auto& light = g_gxState.lights[i];
+      for (int j = 0; j < 3; ++j) {
+        pos[i * 3 + j] = light.pos[j]; dir[i * 3 + j] = light.dir[j];
+        cosAtt[i * 3 + j] = light.cosAtt[j]; distAtt[i * 3 + j] = light.distAtt[j];
+      }
+      for (int j = 0; j < 4; ++j) color[i * 4 + j] = light.color[j];
+    }
+    if (prog.u_lightPos >= 0) g.Uniform3fv(prog.u_lightPos, 8, pos);
+    if (prog.u_lightDir >= 0) g.Uniform3fv(prog.u_lightDir, 8, dir);
+    if (prog.u_lightColor >= 0) g.Uniform4fv(prog.u_lightColor, 8, color);
+    if (prog.u_lightCosAtt >= 0) g.Uniform3fv(prog.u_lightCosAtt, 8, cosAtt);
+    if (prog.u_lightDistAtt >= 0) g.Uniform3fv(prog.u_lightDistAtt, 8, distAtt);
   }
   if (prog.u_tevReg >= 0) {
     GLint regs[16];
