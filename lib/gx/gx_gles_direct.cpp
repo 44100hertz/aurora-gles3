@@ -35,11 +35,12 @@ void shutdown() noexcept {}
 void resize(uint32_t, uint32_t) noexcept {}
 void begin_frame() noexcept {}
 void end_frame() noexcept {}
-void draw_prim(GXPrimitive, GXVtxFmt, uint16_t, const uint8_t*, uint32_t) noexcept {}
+void draw_prim(GXPrimitive, GXVtxFmt, uint16_t, const uint8_t*, uint32_t, const uint8_t*, uint32_t) noexcept {}
 void copy_tex(const void*, bool) noexcept {}
 void begin_offscreen(uint32_t, uint32_t) noexcept {}
 void end_offscreen() noexcept {}
 void evict_texture(uint32_t) noexcept {}
+void evict_copy_texture(const void*) noexcept {}
 void invalidate_textures() noexcept {}
 void get_render_target_size(uint32_t& w, uint32_t& h) noexcept { w = 0; h = 0; }
 
@@ -554,7 +555,8 @@ inline void read_color_rgba8(const uint8_t* p, GXCompType type, bool le, uint8_t
     out[3] = static_cast<uint8_t>((v & 0xF) * 17);
   } break;
   case GX_RGBA6: {
-    const uint32_t v = (uint32_t{p[0]} << 16) | (uint32_t{p[1]} << 8) | p[2];
+    const uint32_t v = le ? (uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16))
+                          : ((uint32_t{p[0]} << 16) | (uint32_t{p[1]} << 8) | p[2]);
     out[0] = static_cast<uint8_t>(((v >> 18) & 0x3F) * 255 / 63);
     out[1] = static_cast<uint8_t>(((v >> 12) & 0x3F) * 255 / 63);
     out[2] = static_cast<uint8_t>(((v >> 6) & 0x3F) * 255 / 63);
@@ -1027,6 +1029,16 @@ void mat4_mul(const float a[16], const float b[16], float out[16]) noexcept {
   }
 }
 
+// GLES requires transpose=false; convert our row-major matrices to column-major.
+void transpose_matrices(float* matrices, int dimension, int count = 1) noexcept {
+  for (int n = 0; n < count; ++n) {
+    float* m = matrices + n * dimension * dimension;
+    for (int r = 0; r < dimension; ++r) {
+      for (int c = r + 1; c < dimension; ++c) std::swap(m[r * dimension + c], m[c * dimension + r]);
+    }
+  }
+}
+
 void build_gl_proj(float out[16]) noexcept {
   // Aurora stores g_gxState.proj in GX NDC Z [-1, 0].
   // Convert row 2 to OpenGL NDC Z [-1, 1]: z_gl = 2 * z_gx + w.
@@ -1167,6 +1179,12 @@ void begin_frame() noexcept {
   g_st.ringIdx = (g_st.ringIdx + 1u) % static_cast<uint32_t>(g_st.vbos.size());
   g_st.vboOffset = 0;
   g_st.iboOffset = 0;
+  // The GPU may still be using this ring slot. Orphan it before unsynchronized writes.
+  g_st.gl.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[g_st.ringIdx]);
+  g_st.gl.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.vboCapacity), nullptr, kGL_STREAM_DRAW);
+  g_st.gl.BindVertexArray(g_st.vao);
+  g_st.gl.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[g_st.ringIdx]);
+  g_st.gl.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
   g_st.efbClearedThisFrame = false;
   auto& g = g_st.gl;
   g.BindFramebuffer(kGL_FRAMEBUFFER, g_st.efb.fbo);
@@ -1248,7 +1266,8 @@ void copy_tex(const void* dest, bool clear) noexcept {
       g.Disable(kGL_SCISSOR_TEST);
       g.BindFramebuffer(kGL_READ_FRAMEBUFFER, srcTarget.fbo);
       g.BindFramebuffer(kGL_DRAW_FRAMEBUFFER, dst.fbo);
-      g.BlitFramebuffer(x0, glY0, x1, glY1, 0, 0, static_cast<GLint>(dst.width), static_cast<GLint>(dst.height),
+      // GX texture row zero is the top row; texture uploads put that row at GL y=0.
+      g.BlitFramebuffer(x0, glY0, x1, glY1, 0, static_cast<GLint>(dst.height), static_cast<GLint>(dst.width), 0,
                         kGL_COLOR_BUFFER_BIT, kGL_LINEAR);
     }
   }
@@ -1275,6 +1294,14 @@ void evict_texture(uint32_t texObjId) noexcept {
   }
 }
 
+void evict_copy_texture(const void* dest) noexcept {
+  if (!g_st.initialized) return;
+  if (auto it = g_st.copyTargets.find(dest); it != g_st.copyTargets.end()) {
+    destroy_fbo(it->second);
+    g_st.copyTargets.erase(it);
+  }
+}
+
 void invalidate_textures() noexcept {
   if (!g_st.initialized) return;
   for (auto& [_, t] : g_st.textures) {
@@ -1289,8 +1316,9 @@ void get_render_target_size(uint32_t& width, uint32_t& height) noexcept {
   height = tgt.height ? tgt.height : g_st.winHeight;
 }
 
-void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes) noexcept {
-  if (!g_st.initialized || vtxCount == 0 || !vtxData || vtxBytes == 0) return;
+void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t* vtxData, uint32_t vtxBytes,
+               const uint8_t* indices, uint32_t indexCount) noexcept {
+  if (!g_st.initialized || vtxCount == 0 || !vtxData || vtxBytes == 0 || (indices && indexCount == 0)) return;
   if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) return;
 
   const auto& vfmt = g_gxState.vtxFmts[fmt];
@@ -1392,6 +1420,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
           idx = read_u16(ptr, false);
           ptr += 2;
         }
+        if (attr == GX_VA_NRM && af.cnt == GX_NRM_NBT3) {
+          const size_t extra = desc == GX_INDEX8 ? 2 : 4;
+          if (static_cast<size_t>(end - ptr) < extra) return;
+          ptr += extra;
+        }
         const auto& arr = g_gxState.arrays[attr];
         if (!arr.data) continue;
         src = static_cast<const uint8_t*>(arr.data) + idx * arr.stride;
@@ -1426,7 +1459,13 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
 
   // 3. Build triangle index list
   g_st.scratchIdx.clear();
-  if (prim == GX_TRIANGLES) {
+  if (indices) {
+    g_st.scratchIdx.resize(indexCount);
+    std::memcpy(g_st.scratchIdx.data(), indices, size_t(indexCount) * sizeof(uint16_t));
+    for (uint16_t idx : g_st.scratchIdx) {
+      if (idx >= vtxCount) return;
+    }
+  } else if (prim == GX_TRIANGLES) {
     g_st.scratchIdx.resize(vtxCount);
     for (uint16_t i = 0; i < vtxCount; ++i) g_st.scratchIdx[i] = i;
   } else if (prim == GX_TRIANGLESTRIP) {
@@ -1563,27 +1602,32 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   float glProj[16];
   build_gl_proj(glProj);
   if (hasPnMtx) {
-    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_TRUE, glProj);
+    transpose_matrices(glProj, 4);
+    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, glProj);
     if (prog.u_posPalette >= 0) {
       std::array<float, 16 * 10> pal{};
       for (int i = 0; i < 10; ++i) mat3x4_to_mat4(g_gxState.pnMtx[i].pos, pal.data() + i * 16);
-      g.UniformMatrix4fv(prog.u_posPalette, 10, kGL_TRUE, pal.data());
+      transpose_matrices(pal.data(), 4, 10);
+      g.UniformMatrix4fv(prog.u_posPalette, 10, kGL_FALSE, pal.data());
     }
     if (prog.u_nrmPalette >= 0) {
       std::array<float, 9 * 10> npal{};
       for (int i = 0; i < 10; ++i) mat3x4_to_mat3(g_gxState.pnMtx[i].nrm, npal.data() + i * 9);
-      g.UniformMatrix3fv(prog.u_nrmPalette, 10, kGL_TRUE, npal.data());
+      transpose_matrices(npal.data(), 3, 10);
+      g.UniformMatrix3fv(prog.u_nrmPalette, 10, kGL_FALSE, npal.data());
     }
   } else {
     const uint32_t cur = std::min<uint32_t>(g_gxState.currentPnMtx, 9);
     float mv[16], mvp[16];
     mat3x4_to_mat4(g_gxState.pnMtx[cur].pos, mv);
     mat4_mul(glProj, mv, mvp);
-    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_TRUE, mvp);
+    transpose_matrices(mvp, 4);
+    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, mvp);
     if (prog.u_nrmMtx >= 0) {
       float nm[9];
       mat3x4_to_mat3(g_gxState.pnMtx[cur].nrm, nm);
-      g.UniformMatrix3fv(prog.u_nrmMtx, 1, kGL_TRUE, nm);
+      transpose_matrices(nm, 3);
+      g.UniformMatrix3fv(prog.u_nrmMtx, 1, kGL_FALSE, nm);
     }
   }
 
@@ -1661,7 +1705,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   for (int i = 0; i < 8; ++i) {
     if (prog.u_tex[i] >= 0) {
       g.ActiveTexture(kGL_TEXTURE0 + i);
-      resolve_texture(static_cast<GXTexMapID>(i));
+      g.BindTexture(kGL_TEXTURE_2D, resolve_texture(static_cast<GXTexMapID>(i)));
       g.Uniform1i(prog.u_tex[i], i);
     }
   }
@@ -1721,6 +1765,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   g.BindVertexArray(g_st.vao);
   g.BindBuffer(kGL_ARRAY_BUFFER, curVbo);
   if (g_st.vboOffset + vBytes > g_st.vboCapacity) {
+    g_st.vboCapacity = std::max(g_st.vboCapacity, vBytes);
     g_st.vboOffset = 0;
     g.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.vboCapacity), nullptr, kGL_STREAM_DRAW);
   }
@@ -1736,6 +1781,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
 
   g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, curIbo);
   if (g_st.iboOffset + iBytes > g_st.iboCapacity) {
+    g_st.iboCapacity = std::max(g_st.iboCapacity, iBytes);
     g_st.iboOffset = 0;
     g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
   }
