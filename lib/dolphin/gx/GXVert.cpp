@@ -91,10 +91,15 @@ void GXEnd() {
   }
 }
 
+static inline uint32_t bswap_f32_bits(f32 v) noexcept {
+  uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  return __builtin_bswap32(bits);
+}
+
 void GXPosition3f32(f32 x, f32 y, f32 z) {
-  GX_WRITE_F32(x);
-  GX_WRITE_F32(y);
-  GX_WRITE_F32(z);
+  const uint32_t buf[3] = {bswap_f32_bits(x), bswap_f32_bits(y), bswap_f32_bits(z)};
+  aurora::gx::fifo::write_data(buf, sizeof(buf));
 }
 
 void GXPosition3u16(u16 x, u16 y, u16 z) {
@@ -122,8 +127,8 @@ void GXPosition3s8(s8 x, s8 y, s8 z) {
 }
 
 void GXPosition2f32(f32 x, f32 y) {
-  GX_WRITE_F32(x);
-  GX_WRITE_F32(y);
+  const uint32_t buf[2] = {bswap_f32_bits(x), bswap_f32_bits(y)};
+  aurora::gx::fifo::write_data(buf, sizeof(buf));
 }
 
 void GXPosition2u16(u16 x, u16 y) {
@@ -151,9 +156,8 @@ void GXPosition1x16(u16 idx) { GX_WRITE_U16(idx); }
 void GXPosition1x8(u8 idx) { GX_WRITE_U8(idx); }
 
 void GXNormal3f32(f32 x, f32 y, f32 z) {
-  GX_WRITE_F32(x);
-  GX_WRITE_F32(y);
-  GX_WRITE_F32(z);
+  const uint32_t buf[3] = {bswap_f32_bits(x), bswap_f32_bits(y), bswap_f32_bits(z)};
+  aurora::gx::fifo::write_data(buf, sizeof(buf));
 }
 
 void GXNormal3s16(s16 x, s16 y, s16 z) {
@@ -180,10 +184,8 @@ void GXColor4f32(f32 r, f32 g, f32 b, f32 a) {
 }
 
 void GXColor4u8(u8 r, u8 g, u8 b, u8 a) {
-  GX_WRITE_U8(r);
-  GX_WRITE_U8(g);
-  GX_WRITE_U8(b);
-  GX_WRITE_U8(a);
+  const u8 buf[4] = {r, g, b, a};
+  aurora::gx::fifo::write_data(buf, sizeof(buf));
 }
 
 void GXColor3u8(u8 r, u8 g, u8 b) {
