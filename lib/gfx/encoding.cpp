@@ -327,6 +327,19 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
   ClipRect currentScissor{};
   bool hasViewport = false;
   bool hasScissor = false;
+  const auto restoreRasterState = [&] {
+    const auto& size = passInfo.colorAttachments[SceneColorAttachmentIndex].size;
+    if (hasViewport) {
+      apply_viewport(pass, currentViewport);
+    } else if (passInfo.colorAttachmentCount > 0) {
+      pass.SetViewport(0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1);
+    }
+    if (hasScissor) {
+      apply_scissor(pass, currentScissor, size);
+    } else if (passInfo.colorAttachmentCount > 0) {
+      pass.SetScissorRect(0, 0, size.width, size.height);
+    }
+  };
 
   // Bind bind group for the whole pass
   pass.SetBindGroup(0, current_static_bg());
@@ -393,8 +406,7 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
           gx::reset_pass_state(false);
           pass.SetBindGroup(0, current_static_bg());
           pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
-          if (hasViewport) apply_viewport(pass, currentViewport);
-          if (hasScissor) apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
+          restoreRasterState();
           drawsInPass = 0;
         }
         --remainingDraws;
@@ -407,8 +419,7 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
           gx::reset_pass_state(false);
           pass.SetBindGroup(0, current_static_bg());
           pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
-          if (hasViewport) apply_viewport(pass, currentViewport);
-          if (hasScissor) apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
+          restoreRasterState();
         }
       }
     } break;
@@ -419,12 +430,7 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
       gx::reset_pass_state(false);
       pass.SetBindGroup(0, current_static_bg());
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
-      if (hasViewport) {
-        apply_viewport(pass, currentViewport);
-      }
-      if (hasScissor) {
-        apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
-      }
+      restoreRasterState();
     } break;
     case CommandType::DebugMarker: {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
@@ -684,6 +690,10 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
       if (use_cpu_staging() && !item.buffer) {
         // Queue writes would execute before all commands in this encoder, including
         // earlier render passes. Snapshot only this upload into a mapped copy source.
+        // Recording already pads each row to 256 bytes, despite recording the
+        // unpadded bytesPerRow in the layout. Do not repack it a second time.
+        // The recording path currently reserves only one image per upload.
+        AURORA_ASSERT(item.size.depthOrArrayLayers <= 1, "Layered staged texture uploads are not supported");
         const uint64_t size = uint64_t{copyBytesPerRow} * item.layout.rowsPerImage;
         const wgpu::BufferDescriptor desc{.label = "CPU texture upload",
                                           .usage = wgpu::BufferUsage::CopySrc,
