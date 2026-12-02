@@ -673,13 +673,6 @@ bool wait_for_staging_buffer(size_t slot) {
 size_t acquire_frame_slot() {
   ZoneScopedN("Acquire frame slot");
   const auto waitStart = PresentClock::now();
-  if (g_useCpuStaging) {
-    const size_t slot = g_frameSlots.acquire();
-    const double waitMs = std::chrono::duration<double, std::milli>{PresentClock::now() - waitStart}.count();
-    webgpu::wayland_readback::g_slotWaitMsAcc += waitMs;
-    TracyPlot("aurora: frameSlotWaitMs", waitMs);
-    return slot;
-  }
   while (true) {
     if (const auto slot = g_frameSlots.try_acquire()) {
       const auto waitDuration = PresentClock::now() - waitStart;
@@ -694,12 +687,9 @@ size_t acquire_frame_slot() {
 
 std::optional<size_t> acquire_mapped_staging_buffer() {
   ZoneScopedN("Acquire mapped staging buffer");
-  if (g_useCpuStaging) {
-    return g_stagingSlots.acquire();
-  }
   while (true) {
     if (auto slot = g_stagingSlots.try_acquire()) {
-      if (wait_for_staging_buffer(*slot)) {
+      if (g_useCpuStaging || wait_for_staging_buffer(*slot)) {
         return *slot;
       }
       g_stagingSlots.release(*slot);
@@ -790,12 +780,15 @@ void end_frame(EndFrameCallback callback) {
           std::memset(bytes.data() + bytes.size(), 0, size - bytes.size());
         }
         const wgpu::TexelCopyTextureInfo dst{.texture = tex};
-        const wgpu::TexelCopyBufferLayout layout{.bytesPerRow = GxWordTextureRowBytes};
-        const wgpu::Extent3D extent{GxWordTextureWidth, static_cast<uint32_t>(size / GxWordTextureRowBytes), 1};
+        const uint32_t rows = static_cast<uint32_t>(size / GxWordTextureRowBytes);
+        const wgpu::TexelCopyBufferLayout layout{.bytesPerRow = GxWordTextureRowBytes, .rowsPerImage = rows};
+        const wgpu::Extent3D extent{GxWordTextureWidth, rows, 1};
         g_queue.WriteTexture(&dst, bytes.data(), size, &layout, &extent);
       };
-      // Custom draws and encoder tasks can consume these buffers without going
-      // through GX (or marking the vertex buffer as used).
+      // Queue writes copy the CPU data and are ordered after earlier submissions
+      // and before this frame's submission. The shared GPU resources therefore
+      // need no per-slot fence, even when the GPU is still executing a frame.
+      // Custom draws and encoder tasks can consume the buffers without GX.
       if (g_resources.vertexBuffer) writeBuf(g_resources.vertexBuffer, packet.verts);
       if (g_resources.storageBuffer) writeBuf(g_resources.storageBuffer, packet.storage);
       writeBuf(g_resources.uniformBuffer, packet.uniforms);
