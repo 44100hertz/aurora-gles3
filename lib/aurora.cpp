@@ -9,10 +9,12 @@
 #include "gx/command_processor.hpp"
 #include "gx/fifo.hpp"
 #include "gx/gx.hpp"
+#include "gx/gx_gles_direct.hpp"
 #include "gx/texture.hpp"
 #include "imgui.hpp"
 #include "webgpu/gpu.hpp"
 #include "webgpu/gpu_prof.hpp"
+#include "webgpu/wayland_readback.hpp"
 #include <webgpu/webgpu_cpp.h>
 #endif
 
@@ -133,10 +135,17 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   AURORA_ASSERT(window::initialize_event_watch(), "Error initializing SDL event watch");
 
 #ifdef AURORA_ENABLE_GX
-  /* Attempt to create a window using the calling application's desired backend */
   AuroraBackend selectedBackend = config.desiredBackend;
   bool windowCreated = false;
-  if (selectedBackend != BACKEND_AUTO && window::create_window(selectedBackend)) {
+  if (gx::gles_direct::enabled()) {
+    selectedBackend = BACKEND_OPENGLES;
+    if (window::create_window(BACKEND_OPENGLES) && gx::gles_direct::initialize(window::get_sdl_window())) {
+      windowCreated = true;
+    } else {
+      window::destroy_window();
+    }
+  }
+  if (!windowCreated && selectedBackend != BACKEND_AUTO && window::create_window(selectedBackend)) {
     if (webgpu::initialize(selectedBackend, config.allowCpuAdapter)) {
       windowCreated = true;
     } else {
@@ -178,6 +187,22 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   });
 
 #ifdef AURORA_ENABLE_GX
+  if (gx::gles_direct::enabled()) {
+    gx::fifo::init();
+    imgui::create_context();
+    const auto size = window::get_window_size();
+    gx::gles_direct::resize(size.fb_width, size.fb_height);
+    Log.info("Direct GX->GLES 3.2 framebuffer {}x{} scale {}", size.fb_width, size.fb_height, size.scale);
+    g_initialFrame = true;
+    g_config.desiredBackend = selectedBackend;
+    return {
+        .backend = selectedBackend,
+        .userPath = g_config.userPath,
+        .cachePath = g_config.cachePath,
+        .window = window::get_sdl_window(),
+        .windowSize = size,
+    };
+  }
   gfx::initialize();
   gx::fifo::init();
   imgui::create_context();
@@ -209,12 +234,19 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 void shutdown() noexcept {
 #ifdef AURORA_ENABLE_GX
   gx::fifo::shutdown();
+  if (gx::gles_direct::enabled()) {
+    gx::gles_direct::shutdown();
+    input::shutdown();
+    window::shutdown();
+    return;
+  }
   gfx::render_worker::synchronize();
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown();
 #endif
   imgui::shutdown();
   gfx::shutdown();
+  webgpu::wayland_readback::shutdown();
   webgpu::shutdown();
 #endif
   input::shutdown();
@@ -228,7 +260,13 @@ const AuroraEvent* update() noexcept {
     input::initialize();
   }
 #ifdef AURORA_ENABLE_GX
+  if (gx::gles_direct::enabled()) {
+    return window::poll_events();
+  }
   gx::update();
+  if (webgpu::g_waylandReadbackPresent && webgpu::wayland_readback::present()) {
+    gfx::after_present();
+  }
 #endif
   return window::poll_events();
 }
@@ -236,6 +274,14 @@ const AuroraEvent* update() noexcept {
 bool begin_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  if (gx::gles_direct::enabled()) {
+    if (!window::is_presentable() || window::is_paused()) {
+      return false;
+    }
+    gx::gles_direct::begin_frame();
+    gx::fifo::begin_frame();
+    return true;
+  }
   {
     if (!window::is_presentable()) {
       webgpu::release_surface();
@@ -264,13 +310,21 @@ bool begin_frame() noexcept {
 void end_frame() noexcept {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+  if (gx::gles_direct::enabled()) {
+    gx::fifo::drain();
+    gx::fifo::end_frame();
+    gx::gles_direct::end_frame();
+    gfx::after_present();
+    return;
+  }
   gx::fifo::drain();
   gx::fifo::end_frame();
   gx::texture::end_frame();
   gfx::finish();
   auto imguiDrawData = imgui::freeze();
 
-  const auto& presentSource = webgpu::present_source();
+  const size_t presentSlot = gfx::detail::current_frame_slot();
+  const auto& presentSource = webgpu::efb_color_for_slot(presentSlot);
   const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
                                                            webgpu::g_graphicsConfig.surfaceConfiguration.height,
                                                            presentSource.size.width, presentSource.size.height);
@@ -285,9 +339,10 @@ void end_frame() noexcept {
   }
 #endif
 
-  gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
+  gfx::end_frame([presentSlot, rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks) {
+    const auto finT0 = std::chrono::steady_clock::now();
     wgpu::Texture currentTexture;
     wgpu::TextureView currentView;
     auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
@@ -295,13 +350,18 @@ void end_frame() noexcept {
       window::SurfaceLock surfaceLock;
       if (window::is_presentable() && g_surface) {
         ZoneScopedN("Acquire texture");
-        wgpu::SurfaceTexture surfaceTexture;
-        g_surface.GetCurrentTexture(&surfaceTexture);
-        surfaceStatus = surfaceTexture.status;
-        if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
-          currentTexture = std::move(surfaceTexture.texture);
-          currentView = currentTexture.CreateView();
+        if (webgpu::g_waylandReadbackPresent) {
+          const auto& config = webgpu::g_graphicsConfig.surfaceConfiguration;
+          currentTexture = webgpu::wayland_readback::acquire(config.width, config.height);
+        } else {
+          wgpu::SurfaceTexture surfaceTexture;
+          g_surface.GetCurrentTexture(&surfaceTexture);
+          surfaceStatus = surfaceTexture.status;
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
+            currentTexture = std::move(surfaceTexture.texture);
+          }
         }
+        if (currentTexture) currentView = currentTexture.CreateView();
       }
     }
 
@@ -311,8 +371,13 @@ void end_frame() noexcept {
       if (rmlBindGroup && !rmlOverlay) {
         presentBindGroup = rmlBindGroup;
       } else {
-        const auto& resampledSource = webgpu::resample_present_source(encoder, viewport);
-        presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
+        const auto& slotSource = webgpu::efb_color_for_slot(presentSlot);
+        const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, &slotSource);
+        if (&resampledSource == &slotSource) {
+          presentBindGroup = webgpu::copy_bind_group_for_slot(presentSlot);
+        } else {
+          presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
+        }
       }
       {
         const std::array attachments{
@@ -343,7 +408,7 @@ void end_frame() noexcept {
         }
         pass.End();
       }
-      {
+      if (imguiDrawData) {
         const std::array attachments{
             wgpu::RenderPassColorAttachment{
                 .view = currentView,
@@ -363,18 +428,28 @@ void end_frame() noexcept {
         imgui::render(pass, imguiDrawData);
         pass.End();
       }
+      if (webgpu::g_waylandReadbackPresent) {
+        webgpu::wayland_readback::copy_to_buffer(encoder);
+      }
     } else {
       Log.info("Skipping present; window not presentable");
     }
     webgpu::gpu_prof::frame_end(encoder);
     const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
     const auto buffer = encoder.Finish(&cmdBufDescriptor);
+    const auto finT1 = std::chrono::steady_clock::now();
+    webgpu::wayland_readback::g_finishMsAcc += std::chrono::duration<double, std::milli>(finT1 - finT0).count();
     {
       ZoneScopedN("Queue Submit");
+      const auto st0 = std::chrono::steady_clock::now();
       g_queue.Submit(1, &buffer);
+      const auto st1 = std::chrono::steady_clock::now();
+      webgpu::wayland_readback::g_submitMsAcc += std::chrono::duration<double, std::milli>(st1 - st0).count();
     }
     webgpu::gpu_prof::after_submit();
-    if (canPresent && g_surface) {
+    if (webgpu::g_waylandReadbackPresent) {
+      if (canPresent) webgpu::wayland_readback::publish();
+    } else if (canPresent && g_surface) {
       ZoneScopedN("Present");
       wgpu::ConvertibleStatus status = wgpu::Status::Error;
       {
@@ -416,12 +491,15 @@ void end_frame() noexcept {
         break;
       }
     }
+    const auto asT0 = std::chrono::steady_clock::now();
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {
         callback();
       }
     }
     gfx::after_submit();
+    const auto asT1 = std::chrono::steady_clock::now();
+    webgpu::wayland_readback::g_afterSubMsAcc += std::chrono::duration<double, std::milli>(asT1 - asT0).count();
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);

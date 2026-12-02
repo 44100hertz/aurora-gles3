@@ -8,11 +8,18 @@
 namespace aurora::gfx::detail {
 
 inline constexpr size_t FrameSlotCount = 2;
+#ifdef AURORA_STAGING_BUFFER_COUNT
+inline constexpr size_t StagingBufferCount = AURORA_STAGING_BUFFER_COUNT;
+#else
 inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
+#endif
+static_assert(StagingBufferCount >= FrameSlotCount);
 inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
                                               StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
 
 const wgpu::Buffer& staging_buffer(size_t slot);
+const uint8_t* cpu_staging_data(size_t slot);
+bool use_cpu_staging() noexcept;
 
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;

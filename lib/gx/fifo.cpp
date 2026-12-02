@@ -2,6 +2,7 @@
 
 #include "../thread.hpp"
 #include "command_processor.hpp"
+#include "gx_gles_direct.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -92,7 +93,7 @@ void worker_main(std::stop_token token) noexcept {
 }
 
 void start_worker() {
-  if (kProcessingMode != ProcessingMode::Thread || sWorkerThread.joinable()) {
+  if (kProcessingMode != ProcessingMode::Thread || gles_direct::enabled() || sWorkerThread.joinable()) {
     return;
   }
   sWorkerThread = thread::Thread{{
@@ -178,7 +179,7 @@ void publish() noexcept {
   if (target > sPublished.load(std::memory_order_relaxed)) {
     sPendingDraws = 0;
     sPublished.store(target, std::memory_order_release);
-    if (kProcessingMode == ProcessingMode::Thread) {
+    if (kProcessingMode == ProcessingMode::Thread && !gles_direct::enabled()) {
       wake_worker();
     } else {
       process_to(target, std::memory_order_relaxed);
@@ -239,7 +240,8 @@ void drain() {
   ZoneScoped;
   const uint64_t target = sStreamBase + detail::sBufferSize;
 
-  switch (kProcessingMode) {
+  const auto mode = gles_direct::enabled() ? ProcessingMode::Inline : kProcessingMode;
+  switch (mode) {
   case ProcessingMode::Drain:
   case ProcessingMode::Inline:
     sPublished.store(target, std::memory_order_relaxed);

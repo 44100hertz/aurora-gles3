@@ -1,6 +1,7 @@
 #include "regs.hpp"
 
 #include "gx_fmt.hpp"
+#include "gx_gles_direct.hpp"
 #include "texture.hpp"
 
 #include <bit>
@@ -273,6 +274,8 @@ void bp_efb_copy(u8, u32 value) noexcept {
   const bool clear = reg_get(value, 1, 11) != 0;
   if (reg_get(value, 1, 14) != 0) {
     Log.warn("STUB: display copy is not implemented");
+  } else if (gles_direct::enabled()) {
+    gles_direct::copy_tex(g_gxState.texCopyDest, clear);
   } else {
     copy_tex(g_gxState.texCopyDest, clear);
   }

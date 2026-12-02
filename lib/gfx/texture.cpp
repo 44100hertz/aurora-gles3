@@ -310,6 +310,9 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   float minLod = texObj.min_lod();
   float maxLod = texObj.max_lod();
   u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+  if (webgpu::g_gxTextureFetch) {
+    maxAnisotropy = 1;
+  }
   if (ref && ref->isReplacement) {
     minLod = 0.f;
     maxLod = 1000.f;

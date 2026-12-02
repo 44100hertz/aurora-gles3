@@ -15,6 +15,7 @@ struct RecordedFrame {
 };
 
 void begin_recording(FramePacket& packet, size_t frameSlot);
+size_t current_frame_slot() noexcept;
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
@@ -66,6 +67,7 @@ struct ConvRequest;
 void queue_palette_conv(tex_palette_conv::ConvRequest req);
 
 Range push_verts(const uint8_t* data, size_t length, size_t alignment);
+void mark_vertex_buffer_used() noexcept;
 template <typename T>
 Range push_verts(ArrayRef<T> data, size_t alignment) {
   return push_verts(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);

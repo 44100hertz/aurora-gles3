@@ -4,6 +4,8 @@
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "gx.hpp"
+
+#include "../gfx/resources.hpp"
 #include "gx_fmt.hpp"
 #include "shader_info.hpp"
 
@@ -1548,7 +1550,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
           fmt::format("\n    // Perspective fog\n    var fogBase = ubuf.fog.a / (ubuf.fog.b - {});", fogDepth);
     }
     if (config.fogRangeEnabled) {
-      fragmentFn += "\n        fogBase *= bitcast<f32>(abuf[imm.fog_range_base + u32(in.pos.x)]);";
+      fragmentFn += "\n        fogBase *= bitcast<f32>(load_word(&abuf, imm.fog_range_base + u32(in.pos.x)));";
     }
     fragmentFn += "\n    var fogF = clamp(fogBase - ubuf.fog.c, 0.0, 1.0);";
     switch (config.fogType) {
@@ -2043,6 +2045,44 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
 )""",
                   uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn, fragmentFnPre,
                   vtxXfrAttrsPre, uniformPre, fragmentOutput, fragmentOutputType, fragmentReturn);
+  if (webgpu::g_gxTextureFetch) {
+    // Preserve the same byte/halfword/float decode helpers; only the source of
+    // each 32-bit word changes. In this mode the source argument identifies a
+    // global R32Uint 2D texture instead of pointing at a storage buffer.
+    constexpr auto bindings = "@group(0) @binding(0)\nvar<storage, read> vbuf: array<u32>;\n"
+                              "@group(0) @binding(1)\nvar<storage, read> abuf: array<u32>;"sv;
+    const auto bindingStart = shaderSource.find(bindings);
+    const auto wordStart = shaderSource.find("fn load_word(");
+    const auto wordEnd = shaderSource.find("fn load_u8(", wordStart);
+    CHECK(bindingStart != std::string::npos && wordStart != std::string::npos && wordEnd != std::string::npos,
+          "GX shader texture-fetch substitutions did not match");
+    shaderSource.replace(bindingStart, bindings.size(), R"(
+@group(0) @binding(0) var vertex_words: texture_2d<u32>;
+@group(0) @binding(1) var array_words: texture_2d<u32>;
+const vbuf: u32 = 0u;
+const abuf: u32 = 1u;)");
+    static_assert(gfx::GxWordTextureWidth == 1024);
+    shaderSource.replace(wordStart, wordEnd - wordStart, R"(
+fn load_word(p: u32, word_idx: u32) -> u32 {
+  let coord = vec2i(i32(word_idx & 1023u), i32(word_idx >> 10u));
+  if (p == vbuf) {
+    return textureLoad(vertex_words, coord, 0).r;
+  }
+  return textureLoad(array_words, coord, 0).r;
+}
+
+)");
+    const auto replaceAll = [&](std::string_view old, std::string_view replacement) {
+      std::size_t cursor = 0;
+      while ((cursor = shaderSource.find(old, cursor)) != std::string::npos) {
+        shaderSource.replace(cursor, old.size(), replacement);
+        cursor += replacement.size();
+      }
+    };
+    replaceAll("ptr<storage, array<u32>>", "u32");
+    replaceAll("&vbuf", "vbuf");
+    replaceAll("&abuf", "abuf");
+  }
   if (dstAlphaMode == DstAlphaMode::DualSource) {
     shaderSource.insert(0, "enable dual_source_blending;\n");
   }

@@ -122,6 +122,9 @@ void shutdown() noexcept {
 }
 
 void process_event(const SDL_Event& event) noexcept {
+  if (ImGui::GetCurrentContext() == nullptr || ImGui::GetIO().BackendPlatformUserData == nullptr) {
+    return;
+  }
   auto renderEvent = event;
   if (g_useSdlRenderer) {
     if (SDL_Renderer* renderer = window::get_sdl_renderer()) {
@@ -208,6 +211,9 @@ DrawData freeze() noexcept {
   ImGui::Render();
 
   auto* data = ImGui::GetDrawData();
+  if (!data || data->CmdListsCount == 0) {
+    return {};
+  }
   data->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
   auto frozen = std::make_shared<DrawData::Impl>();
   frozen->drawData = *data;

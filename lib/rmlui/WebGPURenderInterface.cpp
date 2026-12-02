@@ -433,6 +433,7 @@ void WebGPURenderInterface::DrawGeometry(Rml::CompiledGeometryHandle geometry, R
   const auto vertexRange =
       gfx::push_verts(reinterpret_cast<const uint8_t*>(geometryData->vertices.data()),
                       geometryData->vertices.size() * sizeof(Rml::Vertex), rmlBufferOffsetAlignment);
+  gfx::mark_vertex_buffer_used();
   const auto indexRange = gfx::push_indices(reinterpret_cast<const uint8_t*>(geometryData->indices.data()),
                                             geometryData->indices.size() * sizeof(uint32_t), rmlBufferOffsetAlignment);
   gfx::push_draw_command(DrawData{
@@ -1726,6 +1727,7 @@ void WebGPURenderInterface::RenderShader(Rml::CompiledShaderHandle shader, Rml::
   const auto vertexRange =
       gfx::push_verts(reinterpret_cast<const uint8_t*>(geometryData->vertices.data()),
                       geometryData->vertices.size() * sizeof(Rml::Vertex), rmlBufferOffsetAlignment);
+  gfx::mark_vertex_buffer_used();
   const auto indexRange = gfx::push_indices(reinterpret_cast<const uint8_t*>(geometryData->indices.data()),
                                             geometryData->indices.size() * sizeof(uint32_t), rmlBufferOffsetAlignment);
   gfx::push_draw_command(DrawData{

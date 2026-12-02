@@ -57,6 +57,10 @@ extern wgpu::BindGroup g_CopyBindGroup;
 extern wgpu::Instance g_instance;
 extern wgpu::AdapterInfo g_adapterInfo;
 extern bool g_hasCoreFeatures;
+// GX vertex/array words are fetched from R32Uint textures when vertex SSBOs are unavailable.
+extern bool g_gxTextureFetch;
+// Dawn cannot create a Wayland EGL swapchain in this version; present via EGLImage/SDL.
+extern bool g_waylandReadbackPresent;
 extern bool g_bcTexturesSupported;
 extern bool g_astcTexturesSupported;
 extern bool g_textureComponentSwizzleSupported;
@@ -70,12 +74,16 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uin
 TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool multisampled);
 bool enable_normal_buffer();
 const TextureWithSampler& present_source() noexcept;
+const TextureWithSampler& efb_color_for_slot(size_t slot) noexcept;
+const TextureWithSampler& efb_depth_for_slot(size_t slot) noexcept;
+wgpu::BindGroup copy_bind_group_for_slot(size_t slot) noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
 void set_resampler(AuroraSampler sampler) noexcept;
 AuroraSampler get_resampler() noexcept;
 Viewport calculate_present_viewport(uint32_t surface_width, uint32_t surface_height, uint32_t content_width,
                                     uint32_t content_height) noexcept;
-const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport);
+const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
+                                                  const TextureWithSampler* sourceOverride = nullptr);
 void draw_clear(const wgpu::RenderPassEncoder& pass, bool clearColor, bool clearAlpha, bool clearDepth,
                 const Vec4<float>& clearColorValue, float clearDepthValue);
 

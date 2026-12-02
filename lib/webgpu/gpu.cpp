@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,6 +17,8 @@
 #include <aurora/gfx.h>
 #include <magic_enum.hpp>
 #include <webgpu/webgpu_cpp.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_video.h>
 
 #include "../gx/gx.hpp"
 #include "../gfx/frame.hpp"
@@ -24,10 +27,12 @@
 #include "../internal.hpp"
 #include "../window.hpp"
 #include "gpu_prof.hpp"
+#include "wayland_readback.hpp"
 
 #ifdef WEBGPU_DAWN
 #include "../dawn/TracyPlatform.hpp"
 #include <dawn/native/DawnNative.h>
+#include <dawn/native/OpenGLBackend.h>
 #endif
 
 namespace aurora::gx {
@@ -48,6 +53,9 @@ GraphicsConfig g_graphicsConfig;
 TextureWithSampler g_frameBuffer;
 TextureWithSampler g_frameBufferResolved;
 TextureWithSampler g_depthBuffer;
+static std::array<TextureWithSampler, 2> g_frameBufferSlots;
+static std::array<TextureWithSampler, 2> g_depthBufferSlots;
+static std::array<wgpu::BindGroup, 2> g_CopyBindGroupSlots;
 TextureWithSampler g_normalBuffer;
 
 // EFB -> XFB copy pipeline
@@ -66,6 +74,8 @@ wgpu::Instance g_instance;
 wgpu::AdapterInfo g_adapterInfo;
 static wgpu::SurfaceCapabilities g_surfaceCapabilities;
 bool g_hasCoreFeatures = false;
+bool g_gxTextureFetch = false;
+bool g_waylandReadbackPresent = false;
 bool g_dualSourceBlendingSupported = false;
 bool g_bcTexturesSupported = false;
 bool g_astcTexturesSupported = false;
@@ -318,6 +328,21 @@ TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool m
 
 const TextureWithSampler& present_source() noexcept {
   return g_graphicsConfig.msaaSamples > 1 ? g_frameBufferResolved : g_frameBuffer;
+}
+
+const TextureWithSampler& efb_color_for_slot(size_t slot) noexcept {
+  const auto& s = g_frameBufferSlots[slot & 1u];
+  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && s.view) ? s : g_frameBuffer;
+}
+
+const TextureWithSampler& efb_depth_for_slot(size_t slot) noexcept {
+  const auto& s = g_depthBufferSlots[slot & 1u];
+  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && s.view) ? s : g_depthBuffer;
+}
+
+wgpu::BindGroup copy_bind_group_for_slot(size_t slot) noexcept {
+  const auto& bg = g_CopyBindGroupSlots[slot & 1u];
+  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && bg) ? bg : g_CopyBindGroup;
 }
 
 void set_resampler(AuroraSampler sampler) noexcept {
@@ -670,10 +695,14 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   return g_device.CreateBindGroup(&bindGroupDescriptor);
 }
 
-const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport) {
-  const auto& source = present_source();
+const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
+                                                  const TextureWithSampler* sourceOverride) {
+  const auto& source = sourceOverride ? *sourceOverride : present_source();
   const uint32_t width = viewport_extent(viewport.width);
   const uint32_t height = viewport_extent(viewport.height);
+  if (g_Resampler == SAMPLER_BILINEAR || (source.size.width == width && source.size.height == height)) {
+    return source;
+  }
   if (!g_resampledFrameBuffer.view || g_resampledFrameBuffer.size.width != width ||
       g_resampledFrameBuffer.size.height != height || g_resampledFrameBuffer.format != source.format) {
     g_resampledFrameBuffer = create_render_texture(width, height, false);
@@ -814,13 +843,25 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   if (!create_surface()) {
     return false;
   }
+  const auto* initVideoDriver = SDL_GetCurrentVideoDriver();
+  const bool wantWaylandEgl = backend == wgpu::BackendType::OpenGLES && initVideoDriver &&
+                              std::string_view{initVideoDriver} == "wayland" &&
+                              wayland_readback::init_egl_context(window::get_sdl_window());
   {
-    const wgpu::RequestAdapterOptions options{
+    wgpu::RequestAdapterOptions options{
         .featureLevel = wgpu::FeatureLevel::Compatibility,
         .powerPreference = wgpu::PowerPreference::HighPerformance,
         .backendType = backend,
         .compatibleSurface = g_surface,
     };
+#ifdef WEBGPU_DAWN
+    dawn::native::opengl::RequestAdapterOptionsGetGLProc glProcOptions{};
+    if (wantWaylandEgl && wayland_readback::g_eglDisplay) {
+      glProcOptions.getProc = wayland_readback::dawn_get_proc;
+      glProcOptions.display = wayland_readback::g_eglDisplay;
+      options.nextInChain = &glProcOptions;
+    }
+#endif
     Log.info("Requesting adapter\n  Feature level: {}\n  Power preference: {}\n  Backend: {}\n  Compatible surface: {}",
              magic_enum::enum_name(options.featureLevel), magic_enum::enum_name(options.powerPreference),
              magic_enum::enum_name(options.backendType), static_cast<bool>(options.compatibleSurface));
@@ -881,11 +922,21 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
            magic_enum::enum_name(g_adapterInfo.adapterType), description);
 
   {
+    wgpu::CompatibilityModeLimits supportedCompatibility{};
     wgpu::Limits supportedLimits{};
+    supportedLimits.nextInChain = &supportedCompatibility;
     g_adapter.GetLimits(&supportedLimits);
+    const auto* forceTextureFetch = std::getenv("AURORA_FORCE_GX_TEXTURE_FETCH");
+    g_gxTextureFetch = (g_backendType == wgpu::BackendType::OpenGLES &&
+                        supportedCompatibility.maxStorageBuffersInVertexStage < 2) ||
+                       (forceTextureFetch && std::string_view{forceTextureFetch} == "1");
+    if (g_gxTextureFetch) {
+      Log.info("Using R32Uint textures for GX vertex fetch (vertex storage-buffer limit: {})",
+               supportedCompatibility.maxStorageBuffersInVertexStage);
+    }
     wgpu::CompatibilityModeLimits compatibilityModeLimits{wgpu::CompatibilityModeLimits::Init{
-        .maxStorageBuffersInVertexStage = 2,
-        .maxStorageBuffersInFragmentStage = 2,
+        .maxStorageBuffersInVertexStage = g_gxTextureFetch ? 0u : 2u,
+        .maxStorageBuffersInFragmentStage = g_gxTextureFetch ? 0u : 2u,
     }};
     const wgpu::Limits requiredLimits{
         .nextInChain = &compatibilityModeLimits,
@@ -968,7 +1019,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
           store_to_cache(key.data(), key.size(), value.data(), value.size(), nullptr);
         });
 
-    constexpr std::array enableToggles{
+    std::vector<const char*> enableToggles{
 #if _WIN32
         "use_dxc",
 #ifndef NDEBUG
@@ -983,9 +1034,11 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         "use_user_defined_labels_in_backend",
 #endif
         "disable_symbol_renaming",
-        "enable_immediate_error_handling",
         "gl_allow_context_on_multi_threads",
     };
+    if (!g_gxTextureFetch) {
+      enableToggles.push_back("enable_immediate_error_handling");
+    }
     constexpr std::array disableToggles{
         "timestamp_quantization",
         // Adreno strikes again!
@@ -1059,7 +1112,13 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     Log.error("Surface has no present modes");
     return false;
   }
-  auto surfaceFormat = best_surface_format();
+  const auto* videoDriver = SDL_GetCurrentVideoDriver();
+  g_waylandReadbackPresent = g_backendType == wgpu::BackendType::OpenGLES && videoDriver &&
+                            std::string_view{videoDriver} == "wayland";
+  auto surfaceFormat = g_waylandReadbackPresent ? wgpu::TextureFormat::RGBA8Unorm : best_surface_format();
+  if (g_waylandReadbackPresent) {
+    Log.info("Using SDL Wayland readback presentation (Dawn EGL swapchain unavailable)");
+  }
   g_vsyncEnabled.store(g_config.vsync, std::memory_order_release);
   auto presentMode = select_present_mode(g_surfaceCapabilities);
   Log.info("Using surface format {}, present mode {}", magic_enum::enum_name(surfaceFormat),
@@ -1101,6 +1160,9 @@ void shutdown() {
   g_frameBuffer = {};
   g_frameBufferResolved = {};
   g_depthBuffer = {};
+  g_frameBufferSlots.fill({});
+  g_depthBufferSlots.fill({});
+  g_CopyBindGroupSlots.fill({});
   g_normalBuffer = {};
   g_graphicsConfig.normalBuffer = false;
   g_queue = {};
@@ -1138,17 +1200,30 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   g_graphicsConfig.surfaceConfiguration.height = nativeHeight;
   auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
   surfaceConfiguration.device = g_device;
-  {
+  if (!g_waylandReadbackPresent) {
     window::SurfaceLock surfaceLock;
     g_surface.Configure(&surfaceConfiguration);
+  } else {
+    wayland_readback::resize_egl_targets(nativeWidth, nativeHeight);
   }
   g_frameBuffer = create_render_texture(width, height, true);
   g_frameBufferResolved = create_render_texture(width, height, false);
   g_depthBuffer = create_depth_texture(width, height);
+  g_frameBufferSlots[0] = g_frameBuffer;
+  g_depthBufferSlots[0] = g_depthBuffer;
+  if (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1) {
+    g_frameBufferSlots[1] = create_render_texture(width, height, true);
+    g_depthBufferSlots[1] = create_depth_texture(width, height);
+  } else {
+    g_frameBufferSlots[1] = {};
+    g_depthBufferSlots[1] = {};
+  }
   if (g_graphicsConfig.normalBuffer) {
     g_normalBuffer = create_normal_texture(width, height);
   }
   g_CopyBindGroup = create_copy_bind_group(present_source());
+  g_CopyBindGroupSlots[0] = g_CopyBindGroup;
+  g_CopyBindGroupSlots[1] = g_frameBufferSlots[1].view ? create_copy_bind_group(g_frameBufferSlots[1]) : wgpu::BindGroup{};
 }
 
 bool refresh_surface(bool recreate) {

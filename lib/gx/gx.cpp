@@ -1,4 +1,5 @@
 #include "gx.hpp"
+#include "gx_gles_direct.hpp"
 
 #include "pipeline.hpp"
 #include "texture.hpp"
@@ -311,7 +312,9 @@ void set_render_viewport(const gfx::Viewport& viewport) noexcept {
     g_gxState.dirty |= DirtyUniform;
   }
   g_gxState.renderViewport = viewport;
-  gfx::set_viewport(viewport);
+  if (!gles_direct::enabled()) {
+    gfx::set_viewport(viewport);
+  }
 }
 
 void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
@@ -321,7 +324,9 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
 
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
   g_gxState.renderScissor = scissor;
-  gfx::set_scissor(scissor);
+  if (!gles_direct::enabled()) {
+    gfx::set_scissor(scissor);
+  }
 }
 
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[static_cast<size_t>(id)]; }

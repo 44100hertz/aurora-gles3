@@ -34,6 +34,7 @@ extern "C" void Android_UnlockActivityMutex(void);
 #include <vector>
 
 #include "rmlui.hpp"
+#include "gx/gx_gles_direct.hpp"
 #include "time_internal.hpp"
 #include "dolphin/vi/vi_internal.hpp"
 
@@ -123,7 +124,11 @@ void resize_swapchain() noexcept {
     SDL_SetRenderScale(g_renderer, size.scale, size.scale);
   }
 #ifdef AURORA_ENABLE_GX
-  webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height);
+  if (gx::gles_direct::enabled()) {
+    gx::gles_direct::resize(size.fb_width, size.fb_height);
+  } else {
+    webgpu::resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height);
+  }
 #endif
 }
 
@@ -265,7 +270,9 @@ void process_event(SDL_Event& event) {
     } else if (event.type == g_sdlCustomEventsStart + CustomEvent::RefreshSurface) {
       // Refresh surface (vsync changed)
 #ifdef AURORA_ENABLE_GX
-      webgpu::refresh_surface(false);
+      if (!gx::gles_direct::enabled()) {
+        webgpu::refresh_surface(false);
+      }
 #endif
     }
     break;
@@ -359,7 +366,29 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, SDL_GetError());
   TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
-  TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, backend != BACKEND_NULL),
+  const auto* driver = SDL_GetCurrentVideoDriver();
+  const bool waylandEgl = backend == BACKEND_OPENGLES && driver && SDL_strcmp(driver, "wayland") == 0;
+  const bool directGxGles = SDL_GetHintBoolean("AURORA_DIRECT_GX_GLES", false);
+  const bool useZeroCopyEgl = waylandEgl && (directGxGles || SDL_GetHintBoolean("AURORA_WAYLAND_EGL", true));
+  if (waylandEgl) {
+    if (useZeroCopyEgl) {
+      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, directGxGles ? 2 : 0);
+      SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+      SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+      SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+      SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+      SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+      flags |= SDL_WINDOW_OPENGL;
+      TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
+          SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
+    } else {
+      SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "opengles2");
+    }
+  }
+  TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN,
+                             backend != BACKEND_NULL && !waylandEgl),
       "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {

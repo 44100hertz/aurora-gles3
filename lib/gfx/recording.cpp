@@ -1,4 +1,5 @@
 #include "recording.hpp"
+#include "../gx/gx_gles_direct.hpp"
 
 #include "encoding.hpp"
 #include "frame.hpp"
@@ -81,12 +82,14 @@ std::string pass_label(std::string_view kind) {
 
 void set_efb_targets(RenderPass& pass) {
   const auto layout = scene_render_target_layout();
+  const auto& efbColor = webgpu::efb_color_for_slot(g_recorder.frameSlot);
+  const auto& efbDepth = webgpu::efb_depth_for_slot(g_recorder.frameSlot);
   pass.colorAttachmentCount = layout.colorAttachmentCount;
   auto& sceneColor = pass.colorAttachments[SceneColorAttachmentIndex];
   sceneColor.semantic = ColorAttachmentSemantic::SceneColor;
   sceneColor.format = layout.colorAttachments[SceneColorAttachmentIndex].format;
-  sceneColor.size = webgpu::g_frameBuffer.size;
-  sceneColor.view = webgpu::g_frameBuffer.view;
+  sceneColor.size = efbColor.size;
+  sceneColor.view = efbColor.view;
   sceneColor.resolveView = layout.sampleCount > 1 ? webgpu::g_frameBufferResolved.view : nullptr;
   for (uint32_t i = SceneColorAttachmentIndex + 1; i < layout.colorAttachmentCount; ++i) {
     auto& color = pass.colorAttachments[i];
@@ -99,13 +102,13 @@ void set_efb_targets(RenderPass& pass) {
       AURORA_ASSERT(false, "Scene render-target attachment {} has no backing texture", i);
     }
   }
-  pass.depthStencilView = webgpu::g_depthBuffer.view;
+  pass.depthStencilView = efbDepth.view;
   pass.depthStencilFormat = layout.depthStencilFormat;
   pass.copySourceTexture =
-      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.texture : webgpu::g_frameBuffer.texture;
+      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.texture : efbColor.texture;
   pass.copySourceView =
-      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.view : webgpu::g_frameBuffer.view;
-  pass.copySourceDepthView = webgpu::g_depthBuffer.view;
+      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.view : efbColor.view;
+  pass.copySourceDepthView = efbDepth.view;
   if (webgpu::g_graphicsConfig.normalBuffer) {
     pass.copySourceNormalTexture = webgpu::g_normalBuffer.texture;
   }
@@ -586,6 +589,8 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
 
+size_t current_frame_slot() noexcept { return g_recorder.frameSlot; }
+
 RecordedFrame end_recording() {
   CHECK(g_recorder.active(), "No active recording session");
   AURORA_ASSERT(!g_recorder.inOffscreen, "end_frame called while offscreen rendering is active");
@@ -790,7 +795,12 @@ gx::DrawData* get_last_draw_command() {
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
-  if (g_recorder.currentRenderPass < current_render_passes().size()) {
+  if (gx::gles_direct::enabled()) {
+    uint32_t w = 0, h = 0;
+    gx::gles_direct::get_render_target_size(w, h);
+    return {w, h};
+  }
+  if (g_recorder.packet != nullptr && g_recorder.currentRenderPass < current_render_passes().size()) {
     const auto& size =
         current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;
     return {size.width, size.height};
@@ -1168,6 +1178,12 @@ void finish() {
     pass.captureDepthSnapshot = true;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
+  }
+}
+
+void mark_vertex_buffer_used() noexcept {
+  if (g_recorder.packet != nullptr) {
+    g_recorder.packet->usesVertexBuffer = true;
   }
 }
 

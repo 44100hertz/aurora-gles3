@@ -14,6 +14,7 @@
 #endif
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "../webgpu/wayland_readback.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
+#include <SDL3/SDL_hints.h>
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gfx {
@@ -105,9 +108,198 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
   }
 }
 
-void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
+struct DummyBarrierState {
+  wgpu::BindGroupLayout bgLayout;
+  wgpu::BindGroup bg;
+  wgpu::PipelineLayout pipeLayout;
+  wgpu::Texture tex;
+  wgpu::Sampler sampler;
+  absl::flat_hash_map<HashType, wgpu::RenderPipeline> pipelines;
+};
+
+DummyBarrierState& dummy_barrier_state() {
+  static DummyBarrierState state;
+  return state;
+}
+
+const RenderTargetLayout* g_currentPassLayout = nullptr;
+PipelineRef g_prevGxPipeline = 0;
+bool g_lastDrawWasGx = false;
+uint32_t g_wordFrame = 0;
+uint32_t g_wordBase = 0;
+uint32_t g_wordAlt = 0;
+
+const wgpu::BindGroup& current_static_bg() {
+  auto& res = resources();
+  if (res.wordBindGroups.size() > 1) {
+    return res.wordBindGroups[g_wordBase + g_wordAlt];
+  }
+  return res.staticBindGroup;
+}
+
+void alternate_word_set(const wgpu::RenderPassEncoder& pass) {
+  const uint32_t g = word_group_size();
+  if (g <= 1) return;
+  g_wordAlt = (g_wordAlt + 1) % g;
+  webgpu::wayland_readback::g_splitCountAcc++;
+  pass.SetBindGroup(0, current_static_bg());
+}
+
+wgpu::RenderPipeline get_dummy_barrier_pipeline(const RenderTargetLayout& layout, bool useNoopBlend) {
+  auto& st = dummy_barrier_state();
+  const HashType key = layout.key ^ (useNoopBlend ? 0x9e3779b97f4a7c15ull : 0ull);
+  auto it = st.pipelines.find(key);
+  if (it != st.pipelines.end()) return it->second;
+
+  if (!st.tex) {
+    const wgpu::TextureDescriptor td{
+        .label = "Mali dummy barrier tex",
+        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
+        .dimension = wgpu::TextureDimension::e2D,
+        .size = {1, 1, 1},
+        .format = wgpu::TextureFormat::RGBA8Unorm,
+    };
+    st.tex = g_device.CreateTexture(&td);
+    const uint32_t zero = 0;
+    const wgpu::TexelCopyTextureInfo dst{.texture = st.tex};
+    const wgpu::TexelCopyBufferLayout ly{.bytesPerRow = 4};
+    const wgpu::Extent3D ext{1, 1, 1};
+    g_queue.WriteTexture(&dst, &zero, 4, &ly, &ext);
+    const wgpu::SamplerDescriptor sd{.label = "Mali dummy barrier sampler"};
+    st.sampler = g_device.CreateSampler(&sd);
+    const std::array bglEntries{
+        wgpu::BindGroupLayoutEntry{
+            .binding = 0,
+            .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
+            .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
+        },
+        wgpu::BindGroupLayoutEntry{
+            .binding = 1,
+            .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
+            .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
+        },
+        wgpu::BindGroupLayoutEntry{
+            .binding = 2,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .sampler = {.type = wgpu::SamplerBindingType::Filtering},
+        },
+    };
+    const wgpu::BindGroupLayoutDescriptor bgld{
+        .label = "Mali dummy barrier BGL",
+        .entryCount = bglEntries.size(),
+        .entries = bglEntries.data(),
+    };
+    st.bgLayout = g_device.CreateBindGroupLayout(&bgld);
+    const auto view = st.tex.CreateView();
+    const std::array bgEntries{
+        wgpu::BindGroupEntry{.binding = 0, .textureView = view},
+        wgpu::BindGroupEntry{.binding = 1, .textureView = view},
+        wgpu::BindGroupEntry{.binding = 2, .sampler = st.sampler},
+    };
+    const wgpu::BindGroupDescriptor bgd{
+        .label = "Mali dummy barrier BG",
+        .layout = st.bgLayout,
+        .entryCount = bgEntries.size(),
+        .entries = bgEntries.data(),
+    };
+    st.bg = g_device.CreateBindGroup(&bgd);
+    const std::array bgls{st.bgLayout, st.bgLayout, st.bgLayout};
+    const wgpu::PipelineLayoutDescriptor pld{
+        .label = "Mali dummy barrier PL",
+        .bindGroupLayoutCount = bgls.size(),
+        .bindGroupLayouts = bgls.data(),
+    };
+    st.pipeLayout = g_device.CreatePipelineLayout(&pld);
+  }
+
+  std::string code = R"(
+@group(0) @binding(0) var t0: texture_2d<f32>;
+@group(0) @binding(1) var t1: texture_2d<f32>;
+@group(2) @binding(0) var t2: texture_2d<f32>;
+@group(2) @binding(2) var s2: sampler;
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
+  let a = textureLoad(t0, vec2i(0, 0), 0).x + textureLoad(t1, vec2i(0, 0), 0).x;
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(-0.995, -1.0), vec2f(-1.0, -0.995));
+  return vec4f(p[vid] + vec2f(a * 0.0), 0.0, 1.0);
+}
+)";
+  if (layout.colorAttachmentCount > 0) {
+    code += "struct Out {\n";
+    for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+      code += fmt::format("  @location({}) c{}: vec4f,\n", i, i);
+    }
+    code += "};\n@fragment fn fs() -> Out {\n  let v = textureSample(t2, s2, vec2f(0.5, 0.5)) * 0.0;\n  var o: Out;\n";
+    for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+      code += fmt::format("  o.c{} = v;\n", i);
+    }
+    code += "  return o;\n}\n";
+  }
+  wgpu::ShaderSourceWGSL wgsl{};
+  wgsl.code = code.c_str();
+  wgpu::ShaderModuleDescriptor smDesc{.nextInChain = &wgsl, .label = "Mali dummy barrier"};
+  auto shader = g_device.CreateShaderModule(&smDesc);
+  const wgpu::BlendState noopBlend{
+      .color = {.operation = wgpu::BlendOperation::Add,
+                .srcFactor = wgpu::BlendFactor::Zero,
+                .dstFactor = wgpu::BlendFactor::One},
+      .alpha = {.operation = wgpu::BlendOperation::Add,
+                .srcFactor = wgpu::BlendFactor::Zero,
+                .dstFactor = wgpu::BlendFactor::One},
+  };
+  std::array<wgpu::ColorTargetState, MaxColorAttachments> targets{};
+  for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+    targets[i] = {
+        .format = layout.colorAttachments[i].format,
+        .blend = useNoopBlend ? &noopBlend : nullptr,
+        .writeMask = useNoopBlend ? wgpu::ColorWriteMask::All : wgpu::ColorWriteMask::None,
+    };
+  }
+  wgpu::FragmentState frag{
+      .module = shader,
+      .entryPoint = "fs",
+      .targetCount = layout.colorAttachmentCount,
+      .targets = targets.data(),
+  };
+  wgpu::DepthStencilState ds{};
+  const wgpu::DepthStencilState* dsPtr = nullptr;
+  if (layout.depthStencilFormat != wgpu::TextureFormat::Undefined) {
+    ds = {.format = layout.depthStencilFormat,
+          .depthWriteEnabled = wgpu::OptionalBool::False,
+          .depthCompare = wgpu::CompareFunction::Always};
+    dsPtr = &ds;
+  }
+  wgpu::RenderPipelineDescriptor desc{
+      .label = "Mali dummy barrier pipeline",
+      .layout = st.pipeLayout,
+      .vertex = {.module = shader, .entryPoint = "vs"},
+      .primitive = {.topology = wgpu::PrimitiveTopology::TriangleList},
+      .depthStencil = dsPtr,
+      .multisample = {.count = layout.sampleCount},
+      .fragment = layout.colorAttachmentCount > 0 ? &frag : nullptr,
+  };
+  auto pipe = g_device.CreateRenderPipeline(&desc);
+  st.pipelines.emplace(key, pipe);
+  return pipe;
+}
+
+void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
+                 const wgpu::RenderPassDescriptor& initialDesc,
+                 std::array<wgpu::RenderPassColorAttachment, MaxColorAttachments>& attachments,
+                 wgpu::RenderPassDepthStencilAttachment& depthStencilAttachment,
+                 FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
+  static const int maxDrawsPerPass = [] {
+    if (const char* s = SDL_GetHint("AURORA_GX_PASS_CAP")) {
+      return std::atoi(s);
+    }
+    return 0;
+  }();
+  const auto passLayout = passInfo.target_layout();
+  g_currentPassLayout = &passLayout;
+  g_prevGxPipeline = 0;
   g_currentPipeline = nullptr;
+  gx::reset_pass_state(true);
+  int drawsInPass = 0;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
 #endif
@@ -117,7 +309,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   bool hasScissor = false;
 
   // Bind bind group for the whole pass
-  pass.SetBindGroup(0, resources().staticBindGroup);
+  pass.SetBindGroup(0, current_static_bg());
   pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
 
   for (auto& cmd : passInfo.commands) {
@@ -155,13 +347,40 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     case CommandType::Draw: {
       auto& draw = cmd.data.draw;
       if (draw.encoder != nullptr) {
+        if (webgpu::g_gxTextureFetch && maxDrawsPerPass > 0 && drawsInPass >= maxDrawsPerPass) {
+          pass.End();
+          for (uint32_t i = 0; i < passInfo.colorAttachmentCount; ++i) {
+            attachments[i].loadOp = wgpu::LoadOp::Load;
+          }
+          if (passInfo.depthStencilView) {
+            if (passInfo.hasDepth) depthStencilAttachment.depthLoadOp = wgpu::LoadOp::Load;
+            if (passInfo.hasStencil) depthStencilAttachment.stencilLoadOp = wgpu::LoadOp::Load;
+          }
+          pass = encoder.BeginRenderPass(&initialDesc);
+          g_currentPipeline = nullptr;
+          g_prevGxPipeline = 0;
+          gx::reset_pass_state(false);
+          pass.SetBindGroup(0, current_static_bg());
+          pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+          if (hasViewport) apply_viewport(pass, currentViewport);
+          if (hasScissor) apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
+          drawsInPass = 0;
+        }
+        g_lastDrawWasGx = false;
         draw.encoder(draw.payload.data(), pass, passInfo);
+        drawsInPass++;
+        if (!g_lastDrawWasGx) {
+          g_prevGxPipeline = 0;
+          gx::reset_pass_state(false);
+        }
       }
     } break;
     case CommandType::CustomDraw: {
       render_custom_draw(cmd.data.customDraw, pass, passInfo);
       g_currentPipeline = nullptr;
-      pass.SetBindGroup(0, resources().staticBindGroup);
+      g_prevGxPipeline = 0;
+      gx::reset_pass_state(false);
+      pass.SetBindGroup(0, current_static_bg());
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
         apply_viewport(pass, currentViewport);
@@ -183,6 +402,9 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     pass.PopDebugGroup();
   }
 #endif
+  g_currentPassLayout = nullptr;
+  g_prevGxPipeline = 0;
+  gx::reset_pass_state(true);
 }
 
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
@@ -237,6 +459,18 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   }
   const auto label = passInfo.label.empty() ? fmt::format("Render pass {}", passIndex)
                                             : fmt::format("{} {}", passInfo.label, passIndex);
+  static const bool dumpPasses = SDL_GetHintBoolean("AURORA_DUMP_PASSES", false);
+  if (dumpPasses && frame.frameIndex == 300) {
+    const auto sz = passInfo.colorAttachmentCount > 0 ? passInfo.colorAttachments[0].size : wgpu::Extent3D{};
+    const auto rsz = passInfo.resolveTarget ? passInfo.resolveTarget->size : wgpu::Extent3D{};
+    Log.info("PASS[{}] '{}' {}x{} ca={} depth={} cmds={} load={} dload={} dstore={} res={}({}x{} fmt={}) snapC={} snapD={}",
+             passIndex, label, sz.width, sz.height, passInfo.colorAttachmentCount, passInfo.hasDepth ? 1 : 0,
+             passInfo.commands.size(), static_cast<int>(attachments[0].loadOp),
+             static_cast<int>(depthStencilAttachment.depthLoadOp),
+             static_cast<int>(depthStencilAttachment.depthStoreOp),
+             passInfo.resolveTarget ? 1 : 0, rsz.width, rsz.height, static_cast<int>(passInfo.resolveFormat),
+             passInfo.snapshotColorDst ? 1 : 0, passInfo.snapshotDepthDst ? 1 : 0);
+  }
   const wgpu::RenderPassDescriptor renderPassDescriptor{
       .label = label.c_str(),
       .colorAttachmentCount = passInfo.colorAttachmentCount,
@@ -246,7 +480,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   };
 
   auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
-  render_pass(pass, frame, passInfo);
+  render_pass(cmd, pass, renderPassDescriptor, attachments, depthStencilAttachment, frame, passInfo);
   pass.End();
 
   if (passInfo.captureDepthSnapshot) {
@@ -344,14 +578,28 @@ constexpr uint64_t TextureUploadStagingOffset = StorageStagingOffset + StorageBu
 constexpr uint32_t align_down_copy_offset(uint32_t value) noexcept { return value & ~3u; }
 
 void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& frame, uint32_t& copied,
-                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst) {
+                               uint32_t highWater, uint64_t stagingOffset, const wgpu::Buffer& dst,
+                               const wgpu::Texture& words = {}) {
   if (highWater <= copied) {
     return;
   }
   const uint32_t copyStart = align_down_copy_offset(copied);
   const uint32_t copyEnd = AURORA_ALIGN(highWater, 4);
-  cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), stagingOffset + copyStart, dst, copyStart,
-                         copyEnd - copyStart);
+  const auto& staging = staging_buffer(frame.stagingBuffer);
+  cmd.CopyBufferToBuffer(staging, stagingOffset + copyStart, dst, copyStart, copyEnd - copyStart);
+  if (words) {
+    // Recopy a partial row if later operations extend the high-water mark into it.
+    const uint32_t firstRow = copied / GxWordTextureRowBytes;
+    const uint32_t endRow = (highWater + GxWordTextureRowBytes - 1) / GxWordTextureRowBytes;
+    const wgpu::TexelCopyBufferInfo src{
+        .layout = {.offset = stagingOffset + uint64_t{firstRow} * GxWordTextureRowBytes,
+                   .bytesPerRow = GxWordTextureRowBytes},
+        .buffer = staging,
+    };
+    const wgpu::TexelCopyTextureInfo tex{.texture = words, .origin = {0, firstRow, 0}};
+    const wgpu::Extent3D size{GxWordTextureWidth, endRow - firstRow, 1};
+    cmd.CopyBufferToTexture(&src, &tex, &size);
+  }
   copied = highWater;
 }
 
@@ -374,26 +622,44 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   const webgpu::gpu_prof::Zone zone{cmd, "Staging copies"};
   const auto& highWater = op.highWater;
   auto& res = resources();
-  copy_staging_buffer_range(cmd, frame, frame.copied.verts, highWater.verts, VertexStagingOffset, res.vertexBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.uniforms, highWater.uniforms, UniformStagingOffset,
-                            res.uniformBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
-                            res.storageBuffer);
+  if (use_cpu_staging()) {
+    frame.copied.verts = highWater.verts;
+    frame.copied.uniforms = highWater.uniforms;
+    frame.copied.indices = highWater.indices;
+    frame.copied.storage = highWater.storage;
+  } else {
+    copy_staging_buffer_range(cmd, frame, frame.copied.verts, highWater.verts, VertexStagingOffset,
+                              res.vertexBuffer, res.vertexWords);
+    copy_staging_buffer_range(cmd, frame, frame.copied.uniforms, highWater.uniforms, UniformStagingOffset,
+                              res.uniformBuffer);
+    copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
+    copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
+                              res.storageBuffer, res.arrayWords);
+  }
 
   if constexpr (UseTextureBuffer) {
     for (size_t i = frame.copied.textureUploadCount; i < op.textureUploads.size(); ++i) {
       const auto& item = *op.textureUploads[i];
-      const wgpu::TexelCopyBufferInfo buf{
-          .layout =
-              wgpu::TexelCopyBufferLayout{
-                  .offset = item.buffer ? item.layout.offset : item.layout.offset + TextureUploadStagingOffset,
-                  .bytesPerRow = AURORA_ALIGN(item.layout.bytesPerRow, 256),
-                  .rowsPerImage = item.layout.rowsPerImage,
-              },
-          .buffer = item.buffer ? item.buffer : staging_buffer(frame.stagingBuffer),
-      };
-      cmd.CopyBufferToTexture(&buf, &item.tex, &item.size);
+      const uint32_t copyBytesPerRow = AURORA_ALIGN(item.layout.bytesPerRow, 256);
+      if (use_cpu_staging() && !item.buffer) {
+        const wgpu::TexelCopyBufferLayout layout{
+            .bytesPerRow = copyBytesPerRow,
+            .rowsPerImage = item.layout.rowsPerImage,
+        };
+        const uint8_t* src = cpu_staging_data(frame.stagingBuffer) + TextureUploadStagingOffset + item.layout.offset;
+        g_queue.WriteTexture(&item.tex, src, uint64_t{copyBytesPerRow} * item.layout.rowsPerImage, &layout, &item.size);
+      } else {
+        const wgpu::TexelCopyBufferInfo buf{
+            .layout =
+                wgpu::TexelCopyBufferLayout{
+                    .offset = item.buffer ? item.layout.offset : item.layout.offset + TextureUploadStagingOffset,
+                    .bytesPerRow = copyBytesPerRow,
+                    .rowsPerImage = item.layout.rowsPerImage,
+                },
+            .buffer = item.buffer ? item.buffer : staging_buffer(frame.stagingBuffer),
+        };
+        cmd.CopyBufferToTexture(&buf, &item.tex, &item.size);
+      }
     }
     frame.copied.textureUpload = highWater.textureUpload;
     frame.copied.textureUploadCount = op.textureUploads.size();
@@ -403,6 +669,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
 
 namespace detail {
 void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
+  const auto encT0 = std::chrono::steady_clock::now();
   copy_staging_to_high_water(cmd, frame, op);
   switch (op.type) {
   case FrameOpType::RenderPass:
@@ -422,6 +689,119 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
     }
     break;
   }
+  const auto encT1 = std::chrono::steady_clock::now();
+  webgpu::wayland_readback::g_encodeMsAcc += std::chrono::duration<double, std::milli>(encT1 - encT0).count();
+}
+void emit_mali_barrier(const wgpu::RenderPassEncoder& pass) {
+  if (!webgpu::g_gxTextureFetch || !g_currentPassLayout) return;
+  webgpu::wayland_readback::g_splitCountAcc++;
+  pass.SetPipeline(get_dummy_barrier_pipeline(*g_currentPassLayout, false));
+  const auto& dummyBg = dummy_barrier_state().bg;
+  pass.SetBindGroup(0, dummyBg);
+  pass.SetBindGroup(1, dummyBg);
+  pass.SetBindGroup(2, dummyBg);
+  pass.Draw(3);
+  pass.SetBindGroup(0, current_static_bg());
+  pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+  g_currentPipeline = nullptr;
+  gx::reset_pass_state(false);
+}
+
+void before_gx_draw(PipelineRef pipeline, const wgpu::RenderPassEncoder& pass) {
+  static const bool barrierAll = SDL_GetHintBoolean("AURORA_GX_BARRIER_ALL", false);
+  g_lastDrawWasGx = true;
+  webgpu::wayland_readback::g_gxDrawCountAcc++;
+  // Mali-G52 (libmali g13p0) hits slot 1 DATA_INVALID_FAULT when consecutive
+  // executed GX draws in the same render pass reuse the same program/texture
+  // bindings while fetching vertex data from textures. A zero-write 1-triangle
+  // barrier draw with a dummy texture breaks that driver state-cache bug
+  // without splitting the render pass.
+  if (webgpu::g_gxTextureFetch && g_currentPassLayout) {
+    const int mode = mali_wa_mode();
+    const bool same = g_prevGxPipeline != 0 && (barrierAll || pipeline == g_prevGxPipeline);
+    if (mode == 1 && same) {
+      emit_mali_barrier(pass);
+    } else if (mode == 2) {
+      static const bool altAll = SDL_GetHintBoolean("AURORA_GX_ALT_ALL", false);
+      if (altAll || same) {
+        alternate_word_set(pass);
+      }
+    }
+  }
+  g_prevGxPipeline = pipeline;
+}
+
+bool between_gx_prepass(const wgpu::RenderPassEncoder& pass) {
+  if (!webgpu::g_gxTextureFetch) return false;
+  switch (mali_wa_mode()) {
+  case 1:
+    emit_mali_barrier(pass);
+    return true;
+  case 2:
+    alternate_word_set(pass);
+    return false;
+  default:
+    return false;
+  }
+}
+
+int mali_wa_mode() noexcept {
+  static const int mode = [] {
+    const char* s = SDL_GetHint("AURORA_GX_MALI_WA");
+    if (!s || !*s) return 2;
+    const std::string v{s};
+    if (v == "none" || v == "0") return 0;
+    if (v == "alttex" || v == "2") return 2;
+    return 1;
+  }();
+  return mode;
+}
+
+uint32_t word_set_count() noexcept {
+  static const uint32_t count = [] {
+    uint32_t n = mali_wa_mode() == 2 ? 4u : 1u;
+    if (const char* s = SDL_GetHint("AURORA_GX_WORD_SETS")) {
+      const int v = std::atoi(s);
+      if (v >= 1 && v <= 8) n = static_cast<uint32_t>(v);
+    }
+    return n;
+  }();
+  return count;
+}
+
+uint32_t word_group_size() noexcept {
+  static const uint32_t g = std::min(word_set_count(), mali_wa_mode() == 2 ? 2u : 1u);
+  return g;
+}
+
+void begin_word_frame() noexcept {
+  const uint32_t g = word_group_size();
+  const uint32_t groups = std::max(1u, word_set_count() / g);
+  g_wordBase = (g_wordFrame++ % groups) * g;
+  g_wordAlt = 0;
+}
+
+uint32_t word_group_base() noexcept { return g_wordBase; }
+
+bool word_alt_vtx_only() noexcept {
+  static const bool v = SDL_GetHintBoolean("AURORA_GX_ALT_VTX_ONLY", true);
+  return v;
+}
+
+bool word_alt_gpu_copy() noexcept {
+  static const bool v = SDL_GetHintBoolean("AURORA_GX_ALT_GPU_COPY", false);
+  return v;
+}
+
+void shutdown_encoding() {
+  gx::reset_pass_state(true);
+  auto& st = dummy_barrier_state();
+  st.pipelines.clear();
+  st.pipeLayout = {};
+  st.bg = {};
+  st.bgLayout = {};
+  st.sampler = {};
+  st.tex = {};
 }
 } // namespace detail
 

@@ -2,6 +2,7 @@
 
 #include "depth_peek.hpp"
 #include "pipeline_cache.hpp"
+#include "encoding.hpp"
 #include "recording.hpp"
 #include "render_worker.hpp"
 #include "resource_cache.hpp"
@@ -14,11 +15,13 @@
 #endif
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "../webgpu/wayland_readback.hpp"
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -27,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include <SDL3/SDL_hints.h>
 #include <tracy/Tracy.hpp>
 #include <magic_enum.hpp>
 
@@ -48,6 +52,8 @@ enum class BufferMapState {
 };
 
 std::array<wgpu::Buffer, StagingBufferCount> g_stagingBuffers;
+std::array<std::vector<u8>, StagingBufferCount> g_cpuStagingBuffers;
+bool g_useCpuStaging = false;
 std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
 uint32_t g_frameIndex = UINT32_MAX;
 
@@ -246,6 +252,8 @@ namespace detail {
 Resources& resources() noexcept { return g_resources; }
 
 const wgpu::Buffer& staging_buffer(size_t slot) { return g_stagingBuffers[slot]; }
+const uint8_t* cpu_staging_data(size_t slot) { return g_cpuStagingBuffers[slot].data(); }
+bool use_cpu_staging() noexcept { return g_useCpuStaging; }
 
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id) {
   std::lock_guard lock{g_runtimeTypeMutex};
@@ -426,55 +434,67 @@ void initialize() {
                "Shared Index Buffer");
   createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, StorageBufferSize,
                "Shared Storage Buffer");
-  for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
-    const auto label = fmt::format("Staging Buffer {}", i);
-    createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, StagingBufferSize,
-                 label.c_str());
-  }
-  for (auto& state : g_mappingStates) {
-    state.store(BufferMapState::Unmapped, std::memory_order_release);
-  }
-  for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
-    map_staging_buffer(slot);
+  g_useCpuStaging = webgpu::g_gxTextureFetch;
+  if (g_useCpuStaging) {
+    for (size_t i = 0; i < g_cpuStagingBuffers.size(); ++i) {
+      g_cpuStagingBuffers[i].resize(StagingBufferSize);
+      g_mappingStates[i].store(BufferMapState::Mapped, std::memory_order_release);
+    }
+  } else {
+    for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
+      const auto label = fmt::format("Staging Buffer {}", i);
+      createBuffer(g_stagingBuffers[i], wgpu::BufferUsage::MapWrite | wgpu::BufferUsage::CopySrc, StagingBufferSize,
+                   label.c_str());
+    }
+    for (auto& state : g_mappingStates) {
+      state.store(BufferMapState::Unmapped, std::memory_order_release);
+    }
+    for (size_t slot = 0; slot < g_stagingBuffers.size(); ++slot) {
+      map_staging_buffer(slot);
+    }
   }
 
   {
-    constexpr std::array layoutEntries{
-        // Vertex data buffer
-        wgpu::BindGroupLayoutEntry{
-            .binding = 0,
-            .visibility = wgpu::ShaderStage::Vertex,
-            .buffer =
-                wgpu::BufferBindingLayout{
-                    .type = wgpu::BufferBindingType::ReadOnlyStorage,
-                },
-        },
-        // Storage data buffer
-        wgpu::BindGroupLayoutEntry{
-            .binding = 1,
-            .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
-            .buffer =
-                wgpu::BufferBindingLayout{
-                    .type = wgpu::BufferBindingType::ReadOnlyStorage,
-                },
-        },
+    std::array layoutEntries{
+        wgpu::BindGroupLayoutEntry{.binding = 0, .visibility = wgpu::ShaderStage::Vertex},
+        wgpu::BindGroupLayoutEntry{.binding = 1, .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment},
     };
+    std::array entries{wgpu::BindGroupEntry{.binding = 0}, wgpu::BindGroupEntry{.binding = 1}};
+    if (webgpu::g_gxTextureFetch) {
+      // The fragment fog lookup calls the same WGSL helper, which statically
+      // references both textures even when it only reads the array texture.
+      layoutEntries[0].visibility |= wgpu::ShaderStage::Fragment;
+      const auto createWords = [](uint64_t size, const char* label) {
+        const wgpu::TextureDescriptor desc{
+            .label = label,
+            .usage = wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding,
+            .dimension = wgpu::TextureDimension::e2D,
+            .size = {GxWordTextureWidth, static_cast<uint32_t>(size / GxWordTextureRowBytes), 1},
+            .format = wgpu::TextureFormat::R32Uint,
+        };
+        return g_device.CreateTexture(&desc);
+      };
+      g_resources.vertexWords = createWords(VertexBufferSize, "GX Vertex Words");
+      g_resources.arrayWords = createWords(StorageBufferSize, "GX Array Words");
+      for (auto& entry : layoutEntries) {
+        entry.texture = {.sampleType = wgpu::TextureSampleType::Uint,
+                         .viewDimension = wgpu::TextureViewDimension::e2D};
+      }
+      entries[0].textureView = g_resources.vertexWords.CreateView();
+      entries[1].textureView = g_resources.arrayWords.CreateView();
+    } else {
+      for (auto& entry : layoutEntries) {
+        entry.buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+      }
+      entries[0].buffer = g_resources.vertexBuffer;
+      entries[1].buffer = g_resources.storageBuffer;
+    }
     const wgpu::BindGroupLayoutDescriptor layoutDesc{
         .label = "Static bind group layout",
         .entryCount = layoutEntries.size(),
         .entries = layoutEntries.data(),
     };
     g_resources.staticBindGroupLayout = g_device.CreateBindGroupLayout(&layoutDesc);
-    const std::array entries{
-        wgpu::BindGroupEntry{
-            .binding = 0,
-            .buffer = g_resources.vertexBuffer,
-        },
-        wgpu::BindGroupEntry{
-            .binding = 1,
-            .buffer = g_resources.storageBuffer,
-        },
-    };
     const wgpu::BindGroupDescriptor bindGroupDescriptor{
         .label = "Static bind group",
         .layout = g_resources.staticBindGroupLayout,
@@ -482,6 +502,54 @@ void initialize() {
         .entries = entries.data(),
     };
     g_resources.staticBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    g_resources.vertexWordSets.clear();
+    g_resources.arrayWordSets.clear();
+    g_resources.wordBindGroups.clear();
+    if (webgpu::g_gxTextureFetch) {
+      const uint32_t sets = detail::word_set_count();
+      const uint32_t grp = detail::word_group_size();
+      const bool vtxOnly = detail::word_alt_vtx_only();
+      g_resources.vertexWordSets.push_back(g_resources.vertexWords);
+      g_resources.arrayWordSets.push_back(g_resources.arrayWords);
+      g_resources.wordBindGroups.push_back(g_resources.staticBindGroup);
+      for (uint32_t i = 1; i < sets; ++i) {
+        const wgpu::TextureDescriptor vdesc{
+            .label = "GX Vertex Words (alt)",
+            .usage = wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding,
+            .dimension = wgpu::TextureDimension::e2D,
+            .size = {GxWordTextureWidth, static_cast<uint32_t>(VertexBufferSize / GxWordTextureRowBytes), 1},
+            .format = wgpu::TextureFormat::R32Uint,
+        };
+        auto vt = g_device.CreateTexture(&vdesc);
+        wgpu::Texture at;
+        const bool isGroupStart = (grp > 0) && ((i % grp) == 0);
+        if (vtxOnly && !isGroupStart) {
+          // Share arrayWords within the same frame group, but still allocate a
+          // distinct arrayWords texture for each frame group to avoid cross-frame stalls.
+          at = g_resources.arrayWordSets[(i / grp) * grp];
+        } else {
+          wgpu::TextureDescriptor adesc = vdesc;
+          adesc.label = "GX Array Words (alt)";
+          adesc.size.height = static_cast<uint32_t>(StorageBufferSize / GxWordTextureRowBytes);
+          at = g_device.CreateTexture(&adesc);
+        }
+        std::array altEntries{
+            wgpu::BindGroupEntry{.binding = 0, .textureView = vt.CreateView()},
+            wgpu::BindGroupEntry{.binding = 1, .textureView = at.CreateView()},
+        };
+        const wgpu::BindGroupDescriptor altDesc{
+            .label = "Static bind group (alt)",
+            .layout = g_resources.staticBindGroupLayout,
+            .entryCount = altEntries.size(),
+            .entries = altEntries.data(),
+        };
+        g_resources.wordBindGroups.push_back(g_device.CreateBindGroup(&altDesc));
+        g_resources.vertexWordSets.push_back(std::move(vt));
+        g_resources.arrayWordSets.push_back(std::move(at));
+      }
+      Log.info("GX word textures: mode={} sets={} group={} vtxOnly={} gpuCopy={}", detail::mali_wa_mode(), sets,
+               detail::word_group_size(), vtxOnly ? 1 : 0, detail::word_alt_gpu_copy() ? 1 : 0);
+    }
   }
 
   {
@@ -560,11 +628,22 @@ void shutdown() {
   g_resources.uniformBuffer = {};
   g_resources.indexBuffer = {};
   g_resources.storageBuffer = {};
+  g_resources.vertexWords = {};
+  g_resources.arrayWords = {};
+  g_resources.vertexWordSets.clear();
+  g_resources.arrayWordSets.clear();
+  g_resources.wordBindGroups.clear();
   g_stagingBuffers.fill({});
+  for (auto& buf : g_cpuStagingBuffers) {
+    buf.clear();
+    buf.shrink_to_fit();
+  }
+  g_useCpuStaging = false;
   for (auto& packet : g_framePackets) {
     packet = {};
   }
   shutdown_recording();
+  detail::shutdown_encoding();
   g_resources.staticBindGroup = {};
   g_resources.staticBindGroupLayout = {};
   g_resources.uniformBindGroup = {};
@@ -595,10 +674,18 @@ bool wait_for_staging_buffer(size_t slot) {
 size_t acquire_frame_slot() {
   ZoneScopedN("Acquire frame slot");
   const auto waitStart = PresentClock::now();
+  if (g_useCpuStaging) {
+    const size_t slot = g_frameSlots.acquire();
+    const double waitMs = std::chrono::duration<double, std::milli>{PresentClock::now() - waitStart}.count();
+    webgpu::wayland_readback::g_slotWaitMsAcc += waitMs;
+    TracyPlot("aurora: frameSlotWaitMs", waitMs);
+    return slot;
+  }
   while (true) {
     if (const auto slot = g_frameSlots.try_acquire()) {
       const auto waitDuration = PresentClock::now() - waitStart;
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
+      webgpu::wayland_readback::g_slotWaitMsAcc += waitMs;
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
       return *slot;
     }
@@ -608,6 +695,9 @@ size_t acquire_frame_slot() {
 
 std::optional<size_t> acquire_mapped_staging_buffer() {
   ZoneScopedN("Acquire mapped staging buffer");
+  if (g_useCpuStaging) {
+    return g_stagingSlots.acquire();
+  }
   while (true) {
     if (auto slot = g_stagingSlots.try_acquire()) {
       if (wait_for_staging_buffer(*slot)) {
@@ -636,12 +726,13 @@ bool begin_frame() {
   frame.frameIndex = g_frameIndex;
   frame.stagingBuffer = *stagingSlot;
   size_t bufferOffset = 0;
-  const auto& stagingBuf = g_stagingBuffers[*stagingSlot];
   const auto mapBuffer = [&](ByteBuffer& buf, uint64_t size) {
     if (size <= 0) {
       return;
     }
-    buf = ByteBuffer{static_cast<u8*>(stagingBuf.GetMappedRange(bufferOffset, size)), static_cast<size_t>(size)};
+    u8* ptr = g_useCpuStaging ? (g_cpuStagingBuffers[*stagingSlot].data() + bufferOffset)
+                              : static_cast<u8*>(g_stagingBuffers[*stagingSlot].GetMappedRange(bufferOffset, size));
+    buf = ByteBuffer{ptr, static_cast<size_t>(size)};
     bufferOffset += size;
   };
   mapBuffer(frame.verts, VertexBufferSize);
@@ -655,6 +746,7 @@ bool begin_frame() {
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
   render_worker::enqueue_begin_frame(frame.frameId, [frameSlot] {
+    detail::begin_word_frame();
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
     webgpu::gpu_prof::frame_begin(g_framePackets[frameSlot].encoder);
@@ -669,6 +761,7 @@ void end_frame(EndFrameCallback callback) {
     const auto cpuFrameTime = PresentClock::now() - g_cpuFrameStart;
     update_ema(g_cpuFrameTimeNs, duration_ns(cpuFrameTime));
     const double cpuFrameTimeMs = std::chrono::duration<double, std::milli>{cpuFrameTime}.count();
+    webgpu::wayland_readback::g_mainFrameMsAcc += cpuFrameTimeMs;
     TracyPlot("aurora: cpuFrameTimeMs", cpuFrameTimeMs);
   }
   const auto recorded = end_recording();
@@ -681,8 +774,80 @@ void end_frame(EndFrameCallback callback) {
   const size_t stagingSlot = frame.stagingBuffer;
   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
-    g_stagingBuffers[stagingSlot].Unmap();
-    g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+    const auto upT0 = std::chrono::steady_clock::now();
+    if (g_useCpuStaging) {
+      const auto writeBuf = [](const wgpu::Buffer& dst, ByteBuffer& bytes) {
+        if (bytes.size() == 0) return;
+        const auto size = AURORA_ALIGN(bytes.size(), 4);
+        if (size > bytes.size()) {
+          std::memset(bytes.data() + bytes.size(), 0, size - bytes.size());
+        }
+        g_queue.WriteBuffer(dst, 0, bytes.data(), size);
+      };
+      const auto uploadWords = [](const wgpu::Texture& tex, ByteBuffer& bytes) {
+        if (bytes.size() == 0) return;
+        const auto size = AURORA_ALIGN(bytes.size(), GxWordTextureRowBytes);
+        if (size > bytes.size()) {
+          std::memset(bytes.data() + bytes.size(), 0, size - bytes.size());
+        }
+        const wgpu::TexelCopyTextureInfo dst{.texture = tex};
+        const wgpu::TexelCopyBufferLayout layout{.bytesPerRow = GxWordTextureRowBytes};
+        const wgpu::Extent3D extent{GxWordTextureWidth, static_cast<uint32_t>(size / GxWordTextureRowBytes), 1};
+        g_queue.WriteTexture(&dst, bytes.data(), size, &layout, &extent);
+      };
+      if (!webgpu::g_gxTextureFetch || packet.usesVertexBuffer) {
+        writeBuf(g_resources.vertexBuffer, packet.verts);
+      }
+      writeBuf(g_resources.uniformBuffer, packet.uniforms);
+      writeBuf(g_resources.indexBuffer, packet.indices);
+      const auto upBufT1 = std::chrono::steady_clock::now();
+      webgpu::wayland_readback::g_upBufMsAcc += std::chrono::duration<double, std::milli>(upBufT1 - upT0).count();
+      if (g_resources.wordBindGroups.size() > 1) {
+        const uint32_t base = detail::word_group_base();
+        const uint32_t g = detail::word_group_size();
+        const bool vtxOnly = detail::word_alt_vtx_only();
+        const bool gpuCopy = detail::word_alt_gpu_copy();
+        if (gpuCopy) {
+          uploadWords(g_resources.vertexWordSets[base], packet.verts);
+          uploadWords(g_resources.arrayWordSets[base], packet.storage);
+          wgpu::CommandEncoderDescriptor copyDesc{.label = "GX word copy"};
+          auto copyEnc = g_device.CreateCommandEncoder(&copyDesc);
+          const auto copyRows = [&](const wgpu::Texture& src, const wgpu::Texture& dst, size_t byteSize) {
+            if (byteSize == 0) return;
+            const uint32_t rows = static_cast<uint32_t>((byteSize + GxWordTextureRowBytes - 1) / GxWordTextureRowBytes);
+            const wgpu::TexelCopyTextureInfo s{.texture = src};
+            const wgpu::TexelCopyTextureInfo d{.texture = dst};
+            const wgpu::Extent3D ext{GxWordTextureWidth, rows, 1};
+            copyEnc.CopyTextureToTexture(&s, &d, &ext);
+          };
+          for (uint32_t i = base + 1; i < base + g && i < g_resources.vertexWordSets.size(); ++i) {
+            copyRows(g_resources.vertexWordSets[base], g_resources.vertexWordSets[i], packet.verts.size());
+            if (!vtxOnly) {
+              copyRows(g_resources.arrayWordSets[base], g_resources.arrayWordSets[i], packet.storage.size());
+            }
+          }
+          const auto copyBuf = copyEnc.Finish();
+          g_queue.Submit(1, &copyBuf);
+        } else {
+          for (uint32_t i = base; i < base + g && i < g_resources.vertexWordSets.size(); ++i) {
+            uploadWords(g_resources.vertexWordSets[i], packet.verts);
+            if (!vtxOnly || i == base) {
+              uploadWords(g_resources.arrayWordSets[i], packet.storage);
+            }
+          }
+        }
+      } else {
+        uploadWords(g_resources.vertexWords, packet.verts);
+        uploadWords(g_resources.arrayWords, packet.storage);
+      }
+      const auto upTexT1 = std::chrono::steady_clock::now();
+      webgpu::wayland_readback::g_upTexMsAcc += std::chrono::duration<double, std::milli>(upTexT1 - upBufT1).count();
+    } else {
+      g_stagingBuffers[stagingSlot].Unmap();
+      g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+    }
+    const auto upT1 = std::chrono::steady_clock::now();
+    webgpu::wayland_readback::g_uploadMsAcc += std::chrono::duration<double, std::milli>(upT1 - upT0).count();
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
@@ -698,9 +863,19 @@ void end_frame(EndFrameCallback callback) {
       callback(encoder, std::move(afterSubmitCallbacks));
     }
     g_frameSlots.release(frameSlot);
+    const auto peT0 = std::chrono::steady_clock::now();
     expire_cached_bind_groups();
-    map_staging_buffer(stagingSlot, true);
-    process_events();
+    if (g_useCpuStaging) {
+      g_stagingSlots.release(stagingSlot);
+    } else {
+      map_staging_buffer(stagingSlot, true);
+    }
+    static const bool skipProcEvents = SDL_GetHintBoolean("AURORA_SKIP_PROC_EVENTS", true);
+    if (!g_useCpuStaging || !skipProcEvents) {
+      process_events();
+    }
+    const auto peT1 = std::chrono::steady_clock::now();
+    webgpu::wayland_readback::g_procEvMsAcc += std::chrono::duration<double, std::milli>(peT1 - peT0).count();
   });
 }
 

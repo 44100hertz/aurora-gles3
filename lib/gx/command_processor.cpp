@@ -1,8 +1,10 @@
 #include "command_processor.hpp"
+#include "gx_gles_direct.hpp"
 
 #include "../gfx/depth_peek.hpp"
 #include "../gfx/recording.hpp"
 #include "../internal.hpp"
+#include "../webgpu/gpu.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
 #include "gx.hpp"
@@ -10,6 +12,10 @@
 #include "regs.hpp"
 #include "shader_info.hpp"
 #include "texture.hpp"
+
+#ifdef DUSK_GX_GLES_DRAW_PROBE
+#include "gx_geometry_trace.hpp"
+#endif
 
 #include <tracy/Tracy.hpp>
 
@@ -20,6 +26,10 @@
 #include <vector>
 
 namespace aurora::gx::fifo {
+#ifdef DUSK_GX_GLES_DRAW_PROBE
+static DirectDrawProbe sDirectDrawProbe = nullptr;
+void set_direct_draw_probe(DirectDrawProbe probe) noexcept { sDirectDrawProbe = probe; }
+#endif
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
@@ -500,13 +510,24 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   if (totalVtxBytes > reader.remaining())
     UNLIKELY { handle_draw_overrun(totalVtxBytes, reader); }
 
+  const auto vertexData = reader.take(totalVtxBytes);
+  if (gles_direct::enabled()) {
+    gles_direct::draw_prim(prim, fmt, vtxCount, vertexData.data(), totalVtxBytes);
+    return;
+  }
+#ifdef DUSK_GX_GLES_DRAW_PROBE
+  dusk::rg503::trace_geometry(g_gxState, prim, fmt, vtxCount, vertexData.data(), totalVtxBytes);
+  if (sDirectDrawProbe && sDirectDrawProbe(prim, fmt, vtxCount, vertexData.data(), totalVtxBytes)) {
+    return;
+  }
+#endif
+
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1;
 
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
-  const auto vertexData = reader.take(totalVtxBytes);
   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
 
   // Try to merge with previous draw call
@@ -696,11 +717,24 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();
     const u32 height = reader.read<u32>();
-    gfx::begin_offscreen(width, height);
+    if (gles_direct::enabled()) {
+      gles_direct::begin_offscreen(width, height);
+    } else {
+      gfx::begin_offscreen(width, height);
+    }
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
-    gfx::end_offscreen();
+    if (gles_direct::enabled()) {
+      gles_direct::end_offscreen();
+    } else {
+      gfx::end_offscreen();
+    }
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
-    evict_texture_object(reader.read<u32>());
+    const u32 id = reader.read<u32>();
+    if (gles_direct::enabled()) {
+      gles_direct::evict_texture(id);
+    } else {
+      evict_texture_object(id);
+    }
   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {
     evict_tlut_object(reader.read<u32>());
   } else if (subCmd == GX_AURORA_DESTROY_COPY_TEX) {
@@ -735,7 +769,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
     // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
+    const gfx::Range idxRange = gles_direct::enabled() ? gfx::Range{} : gfx::push_indices(indexData.data(), indexData.size(), 4);
     u32 vtxSize;
     if (g_gxState.lastVtxFmt == fmt) {
       vtxSize = g_gxState.lastVtxSize;
@@ -744,6 +778,10 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
     const auto vertexData = reader.take(totalVtxBytes);
+  if (gles_direct::enabled()) {
+    gles_direct::draw_prim(prim, fmt, vtxCount, vertexData.data(), totalVtxBytes);
+    return;
+  }
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
       push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
