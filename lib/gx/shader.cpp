@@ -1852,7 +1852,7 @@ fn fetch_u8_1(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -
 }}
 
 fn fetch_s8_1(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> f32 {{
-  let v = (bitcast<i32>(raw_fetch_u8_1(p, byte_off)) << 24) >> 24;
+  let v = bitcast<i32>(raw_fetch_u8_1(p, byte_off) << 24u) >> 24u;
   return f32(v) / f32(1u << frac);
 }}
 
@@ -1862,7 +1862,7 @@ fn fetch_u8_2(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -
 }}
 
 fn fetch_s8_2(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec2f {{
-  let v = (bitcast<vec2i>(raw_fetch_u8_2(p, byte_off)) << vec2u(24u)) >> vec2u(24u);
+  let v = bitcast<vec2i>(raw_fetch_u8_2(p, byte_off) << vec2u(24u)) >> vec2u(24u);
   return vec2f(v) / f32(1u << frac);
 }}
 
@@ -1872,7 +1872,7 @@ fn fetch_u8_3(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -
 }}
 
 fn fetch_s8_3(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec3f {{
-  let v = (bitcast<vec3i>(raw_fetch_u8_3(p, byte_off)) << vec3u(24u)) >> vec3u(24u);
+  let v = bitcast<vec3i>(raw_fetch_u8_3(p, byte_off) << vec3u(24u)) >> vec3u(24u);
   return vec3f(v) / f32(1u << frac);
 }}
 
@@ -1882,7 +1882,7 @@ fn fetch_u8_4(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -
 }}
 
 fn fetch_s8_4(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec4f {{
-  let v = (bitcast<vec4i>(raw_fetch_u8_4(p, byte_off)) << vec4u(24u)) >> vec4u(24u);
+  let v = bitcast<vec4i>(raw_fetch_u8_4(p, byte_off) << vec4u(24u)) >> vec4u(24u);
   return vec4f(v) / f32(1u << frac);
 }}
 
@@ -1902,7 +1902,7 @@ fn fetch_u16_2(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) 
 }}
 
 fn fetch_s16_2(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec2f {{
-  let v = (bitcast<vec2i>(raw_fetch_u16_2(p, byte_off, le)) << vec2u(16u)) >> vec2u(16u);
+  let v = bitcast<vec2i>(raw_fetch_u16_2(p, byte_off, le) << vec2u(16u)) >> vec2u(16u);
   return vec2f(v) / f32(1u << frac);
 }}
 
@@ -1912,7 +1912,7 @@ fn fetch_u16_3(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) 
 }}
 
 fn fetch_s16_3(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec3f {{
-  let v = (bitcast<vec3i>(raw_fetch_u16_3(p, byte_off, le)) << vec3u(16u)) >> vec3u(16u);
+  let v = bitcast<vec3i>(raw_fetch_u16_3(p, byte_off, le) << vec3u(16u)) >> vec3u(16u);
   return vec3f(v) / f32(1u << frac);
 }}
 
@@ -1922,7 +1922,7 @@ fn fetch_u16_4(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) 
 }}
 
 fn fetch_s16_4(p: ptr<storage, array<u32>>, byte_off: u32, frac: u32, le: bool) -> vec4f {{
-  let v = (bitcast<vec4i>(raw_fetch_u16_4(p, byte_off, le)) << vec4u(16u)) >> vec4u(16u);
+  let v = bitcast<vec4i>(raw_fetch_u16_4(p, byte_off, le) << vec4u(16u)) >> vec4u(16u);
   return vec4f(v) / f32(1u << frac);
 }}
 
