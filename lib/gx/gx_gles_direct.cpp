@@ -190,6 +190,9 @@ struct GLProcs {
   void (*EnableVertexAttribArray)(GLuint) = nullptr;
   void (*DisableVertexAttribArray)(GLuint) = nullptr;
   void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) = nullptr;
+  void (*VertexAttribFormat)(GLuint, GLint, GLenum, GLboolean, GLuint) = nullptr;
+  void (*VertexAttribBinding)(GLuint, GLuint) = nullptr;
+  void (*BindVertexBuffer)(GLuint, GLuint, GLintptr, GLsizei) = nullptr;
   void (*DrawElements)(GLenum, GLsizei, GLenum, const void*) = nullptr;
   void (*DrawArrays)(GLenum, GLint, GLsizei) = nullptr;
   GLuint (*CreateShader)(GLenum) = nullptr;
@@ -344,6 +347,14 @@ struct DiskBinary {
   std::vector<uint8_t> data;
 };
 
+struct OutputAttr { GLint comps; GLenum type; GLboolean normalized; size_t offset; };
+struct SlotTextureCache {
+  GXTexObj_ obj{};
+  const void* tlutData = nullptr;
+  uint32_t tlutFormat = 0, tlutVersion = 0, tlutEntries = 0;
+  GLuint glTex = 0;
+};
+
 struct DirectState {
   GLProcs gl{};
   SDL_Window* window = nullptr;
@@ -394,6 +405,9 @@ struct DirectState {
   int curScissorEnabled = -1;
   GLuint boundProgram = 0;
   int maxEnabledAttribs = 0;
+  int lastOutputCount = -1;
+  std::array<OutputAttr, 16> lastOutputAttrs{};
+  std::array<SlotTextureCache, 8> slotTextures{};
 
   absl::flat_hash_map<uint64_t, CachedProgram> programs;
   absl::flat_hash_map<TexCacheKey, CachedTex> textures;
@@ -510,6 +524,8 @@ void save_disk_cache() {
 
 void invalidate_texture_bindings() { g_st.boundTex.fill(~GLuint(0)); g_st.activeTexUnit = -1; }
 void reset_gl_state_cache() {
+  g_st.lastOutputCount = -1;
+  g_st.slotTextures = {};
   invalidate_texture_bindings();
   g_st.boundFbo = ~GLuint(0);
   g_st.hasVp = g_st.hasDepthRange = g_st.hasScissor = false;
@@ -527,7 +543,7 @@ GLint map_gl_filter(GXTexFilter) noexcept;
 template <typename T, typename O>
 void apply_sampler(T& cache, const O& obj) {
   auto set = [&](GLenum param, GLint value, GLint& current) {
-    if (current != value) { g_st.gl.TexParameteri(kGL_TEXTURE_2D, param, value); current = value; }
+    if (current != value) { g_st.slotTextures = {}; g_st.gl.TexParameteri(kGL_TEXTURE_2D, param, value); current = value; }
   };
   set(kGL_TEXTURE_WRAP_S, map_gl_wrap(obj.wrap_s()), cache.wrapS);
   set(kGL_TEXTURE_WRAP_T, map_gl_wrap(obj.wrap_t()), cache.wrapT);
@@ -571,6 +587,9 @@ bool load_all_procs(GLProcs& g) {
   ok &= load_gl(g.EnableVertexAttribArray, "glEnableVertexAttribArray");
   ok &= load_gl(g.DisableVertexAttribArray, "glDisableVertexAttribArray");
   ok &= load_gl(g.VertexAttribPointer, "glVertexAttribPointer");
+  g.VertexAttribFormat = reinterpret_cast<decltype(g.VertexAttribFormat)>(SDL_GL_GetProcAddress("glVertexAttribFormat"));
+  g.VertexAttribBinding = reinterpret_cast<decltype(g.VertexAttribBinding)>(SDL_GL_GetProcAddress("glVertexAttribBinding"));
+  g.BindVertexBuffer = reinterpret_cast<decltype(g.BindVertexBuffer)>(SDL_GL_GetProcAddress("glBindVertexBuffer"));
   ok &= load_gl(g.DrawElements, "glDrawElements");
   ok &= load_gl(g.DrawArrays, "glDrawArrays");
   ok &= load_gl(g.CreateShader, "glCreateShader");
@@ -1012,6 +1031,29 @@ GLint map_gl_filter(GXTexFilter f) noexcept {
 // ---- Texture lookup / decode via gx-gles ----
 GLuint resolve_texture(GXTexMapID id) {
   const auto& obj = g_gxState.loadedTextures[id];
+  const auto* slotTlut = is_palette_format(obj.format()) && obj.tlut < MaxTluts
+      ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
+  auto& slotCache = g_st.slotTextures[id];
+  const auto& prev = slotCache.obj;
+  if (slotCache.glTex && prev.texObjId == obj.texObjId && prev.texDataVersion == obj.texDataVersion &&
+      prev.data == obj.data && prev.width() == obj.width() && prev.height() == obj.height() &&
+      prev.format() == obj.format() && prev.mode0 == obj.mode0 && prev.tlut == obj.tlut &&
+      slotCache.tlutData == (slotTlut ? slotTlut->data : nullptr) &&
+      slotCache.tlutFormat == (slotTlut ? static_cast<uint32_t>(slotTlut->format) : 0u) &&
+      slotCache.tlutVersion == (slotTlut ? slotTlut->tlutDataVersion : 0u) &&
+      slotCache.tlutEntries == (slotTlut ? slotTlut->numEntries : 0u)) {
+    bind_texture(static_cast<int>(id), slotCache.glTex);
+    return slotCache.glTex;
+  }
+  const auto remember = [&](GLuint tex) {
+    slotCache.obj = obj;
+    slotCache.tlutData = slotTlut ? slotTlut->data : nullptr;
+    slotCache.tlutFormat = slotTlut ? static_cast<uint32_t>(slotTlut->format) : 0u;
+    slotCache.tlutVersion = slotTlut ? slotTlut->tlutDataVersion : 0u;
+    slotCache.tlutEntries = slotTlut ? slotTlut->numEntries : 0u;
+    slotCache.glTex = tex;
+    return tex;
+  };
   const auto fallback = [&](const char* reason) {
     static unsigned warnings = 0;
     if (warnings < 10) {
@@ -1089,11 +1131,11 @@ GLuint resolve_texture(GXTexMapID id) {
       apply_sampler(sampler, obj);
       target.palWrapS = sampler.wrapS; target.palWrapT = sampler.wrapT;
       target.palMinF = sampler.minFilter; target.palMagF = sampler.magFilter;
-      return target.palTex;
+      return remember(target.palTex);
     }
     bind_texture(static_cast<int>(id), target.colorTex);
     apply_sampler(target, obj);
-    return target.colorTex;
+    return remember(target.colorTex);
   }
   if (!obj.data) return g_st.whiteTex;
 
@@ -1114,7 +1156,7 @@ GLuint resolve_texture(GXTexMapID id) {
   if (auto it = g_st.textures.find(key); it != g_st.textures.end()) {
     bind_texture(static_cast<int>(id), it->second.glTex);
     apply_sampler(it->second, obj);
-    return it->second.glTex;
+    return remember(it->second.glTex);
   }
 
   g_st.accTexMiss++;
@@ -1181,7 +1223,7 @@ GLuint resolve_texture(GXTexMapID id) {
   entry.glTex = glTex; entry.width = img.width; entry.height = img.height;
   apply_sampler(entry, obj);
   g_st.textures.emplace(key, entry);
-  return glTex;
+  return remember(glTex);
 }
 
 // ---- Shader compilation & caching ----
@@ -1735,6 +1777,7 @@ void end_offscreen() noexcept {
 
 void copy_tex(const void* dest, bool clear) noexcept {
   if (!g_st.initialized) return;
+  g_st.slotTextures = {};
   g_st.boundFbo = ~GLuint(0);
   g_st.curScissorEnabled = -1;
   if (clear) g_st.curColorMask = g_st.curDepthMask = -1;
@@ -1779,6 +1822,7 @@ void copy_tex(const void* dest, bool clear) noexcept {
 
 void evict_texture(uint32_t texObjId) noexcept {
   if (!g_st.initialized) return;
+  g_st.slotTextures = {};
   invalidate_texture_bindings();
   g_st.accTexEvict++;
   for (auto it = g_st.textures.begin(); it != g_st.textures.end();) {
@@ -1793,6 +1837,7 @@ void evict_texture(uint32_t texObjId) noexcept {
 
 void evict_copy_texture(const void* dest) noexcept {
   if (!g_st.initialized) return;
+  g_st.slotTextures = {};
   invalidate_texture_bindings();
   if (auto it = g_st.copyTargets.find(dest); it != g_st.copyTargets.end()) {
     destroy_fbo(it->second);
@@ -1802,6 +1847,7 @@ void evict_copy_texture(const void* dest) noexcept {
 
 void invalidate_textures() noexcept {
   if (!g_st.initialized) return;
+  g_st.slotTextures = {};
   invalidate_texture_bindings();
   g_st.accTexInv++;
   g_st.frameTexInv++;
@@ -1851,8 +1897,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   }
 
   // Match the direct attributes emitted by vtx_layout, with a four-byte aligned stride.
-  struct OutputAttribute { GLint comps; GLenum type; GLboolean normalized; size_t offset; };
-  std::array<OutputAttribute, 16> outputAttrs{};
+  std::array<OutputAttr, 16> outputAttrs{};
   std::array<size_t, 21> outOff{};
   size_t cursor = 0;
   int outputCount = 0;
@@ -1965,9 +2010,12 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   if (!reserve(kGL_ARRAY_BUFFER, vBytes, g_st.vboOffset, g_st.vboCapacity, g_st.ringVboCapacity[slot], g_st.vbos[slot], g_st.ringVboPtr[slot]) ||
       (!drawArrays && !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot]))) return;
   const size_t vOff = g_st.vboOffset, iOff = g_st.iboOffset;
-  g_st.scratchVtx.resize(vBytes); if (!drawArrays) g_st.scratchIdx.resize(drawIndexCount);
-  uint8_t* vertices = g_st.scratchVtx.data();
-  uint16_t* outIdx = g_st.scratchIdx.data();
+  if (!g_st.persistent) {
+    g_st.scratchVtx.resize(vBytes); if (!drawArrays) g_st.scratchIdx.resize(drawIndexCount);
+  }
+  uint8_t* vertices = g_st.persistent ? g_st.ringVboPtr[slot] + vOff : g_st.scratchVtx.data();
+  uint16_t* outIdx = drawArrays ? nullptr : g_st.persistent
+      ? reinterpret_cast<uint16_t*>(g_st.ringIboPtr[slot] + iOff) : g_st.scratchIdx.data();
   struct FastAttr { const ActiveAttr* attr = nullptr; size_t input = 0; };
   FastAttr pn, pos, nrm, tex0, tex1;
   bool fast = true;
@@ -1997,8 +2045,19 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
       if (a.compType == GX_F32 && a.le) std::memcpy(output + a.outOffset, src, a.comps * sizeof(float));
       else {
         float vals[3]{};
-        for (int c = 0; c < a.comps; ++c)
-          vals[c] = read_comp(src + c * a.compBytes, static_cast<GXCompType>(a.compType), a.scale, a.le);
+        if (a.compType == GX_F32) {
+          for (int c = 0; c < a.comps; ++c) {
+            uint32_t bits; std::memcpy(&bits, src + c * 4, 4);
+            bits = __builtin_bswap32(bits);
+            std::memcpy(&vals[c], &bits, 4);
+          }
+        } else if (a.compType == GX_S16) {
+          for (int c = 0; c < a.comps; ++c)
+            vals[c] = static_cast<float>(static_cast<int16_t>(read_u16(src + c * 2, a.le))) * a.scale;
+        } else {
+          for (int c = 0; c < a.comps; ++c)
+            vals[c] = static_cast<float>(static_cast<int8_t>(src[c])) * a.scale;
+        }
         std::memcpy(output + a.outOffset, vals, a.comps * sizeof(float));
       }
     };
@@ -2446,10 +2505,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   const auto tAfterShd = std::chrono::steady_clock::now();
   g_st.accShdMs += std::chrono::duration<double, std::milli>(tAfterShd - tAfterUnp).count();
   g_st.accVboBytes += vBytes + iBytes;
-  if (g_st.persistent) {
-    std::memcpy(g_st.ringVboPtr[slot] + vOff, vertices, vBytes);
-    if (!drawArrays) std::memcpy(g_st.ringIboPtr[slot] + iOff, outIdx, iBytes);
-  } else {
+  if (!g_st.persistent) {
     if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, vOff, vBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
       std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
     } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
@@ -2462,17 +2518,29 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   const auto tAfterMap = std::chrono::steady_clock::now();
   g_st.accMapMs += std::chrono::duration<double, std::milli>(tAfterMap - tAfterShd).count();
 
-  int loc = 0;
-  for (; loc < outputCount; ++loc) {
-    const auto& a = outputAttrs[loc];
-    if (loc >= g_st.maxEnabledAttribs) g.EnableVertexAttribArray(static_cast<GLuint>(loc));
-    g.VertexAttribPointer(static_cast<GLuint>(loc), a.comps, a.type, a.normalized, static_cast<GLsizei>(outStride),
-                          reinterpret_cast<const void*>(vOff + a.offset));
+  const bool separateFormat = g.VertexAttribFormat && g.VertexAttribBinding && g.BindVertexBuffer;
+  const bool formatChanged = g_st.lastOutputCount != outputCount ||
+      std::memcmp(g_st.lastOutputAttrs.data(), outputAttrs.data(), outputCount * sizeof(OutputAttr)) != 0;
+  if (!separateFormat || formatChanged) {
+    for (int loc = 0; loc < outputCount; ++loc) {
+      const auto& a = outputAttrs[loc];
+      if (loc >= g_st.maxEnabledAttribs) g.EnableVertexAttribArray(static_cast<GLuint>(loc));
+      if (separateFormat) {
+        g.VertexAttribFormat(loc, a.comps, a.type, a.normalized, static_cast<GLuint>(a.offset));
+        g.VertexAttribBinding(loc, 0);
+      } else {
+        g.VertexAttribPointer(loc, a.comps, a.type, a.normalized, static_cast<GLsizei>(outStride),
+                              reinterpret_cast<const void*>(vOff + a.offset));
+      }
+    }
+    for (int i = outputCount; i < g_st.maxEnabledAttribs; ++i) g.DisableVertexAttribArray(i);
+    g_st.maxEnabledAttribs = outputCount;
+    if (separateFormat) {
+      g_st.lastOutputCount = outputCount;
+      std::memcpy(g_st.lastOutputAttrs.data(), outputAttrs.data(), outputCount * sizeof(OutputAttr));
+    }
   }
-  for (int i = loc; i < g_st.maxEnabledAttribs; ++i) {
-    g.DisableVertexAttribArray(static_cast<GLuint>(i));
-  }
-  g_st.maxEnabledAttribs = loc;
+  if (separateFormat) g.BindVertexBuffer(0, g_st.vbos[slot], static_cast<GLintptr>(vOff), static_cast<GLsizei>(outStride));
 
   const GLenum glMode = prim == GX_LINES ? kGL_LINES : prim == GX_LINESTRIP ? kGL_LINE_STRIP :
                         prim == GX_POINTS ? kGL_POINTS :
