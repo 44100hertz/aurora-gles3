@@ -401,6 +401,8 @@ uint32_t scaled_size(uint32_t size) {
   return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
 }
 
+constexpr uint32_t kDiskCacheVersion = 2;
+
 std::string disk_cache_path() {
   return std::string(g_config.cachePath ? g_config.cachePath : "/tmp") + "/gx_gles_progs.bin";
 }
@@ -426,7 +428,7 @@ void load_disk_cache() {
   uint32_t magic, version, count;
   uint64_t hash;
   if (!read_value(in, magic) || !read_value(in, version) || !read_value(in, hash) || !read_value(in, count) ||
-      magic != 0x47584742 || version != 1 || hash != g_st.driverHash || count > 65536) return;
+      magic != 0x47584742 || version != kDiskCacheVersion || hash != g_st.driverHash || count > 65536) return;
   // Reject truncated or unreasonably large caches before allocating binary data.
   in.seekg(0, std::ios::end);
   const auto end = in.tellg();
@@ -447,7 +449,7 @@ void load_disk_cache() {
 void save_disk_cache() {
   const std::string path = disk_cache_path(), tmp = path + ".tmp";
   std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-  const uint32_t magic = 0x47584742, version = 1, count = static_cast<uint32_t>(g_st.diskBinaries.size());
+  const uint32_t magic = 0x47584742, version = kDiskCacheVersion, count = static_cast<uint32_t>(g_st.diskBinaries.size());
   write_value(out, magic); write_value(out, version); write_value(out, g_st.driverHash); write_value(out, count);
   for (const auto& [key, bin] : g_st.diskBinaries) {
     const uint32_t size = static_cast<uint32_t>(bin.data.size());
@@ -958,7 +960,7 @@ GLint map_gl_filter(GXTexFilter f) noexcept {
 // ---- Texture lookup / decode via gx-gles ----
 GLuint resolve_texture(GXTexMapID id) {
   const auto& obj = g_gxState.loadedTextures[id];
-  if (!obj.data || obj.width() == 0 || obj.height() == 0) {
+  if (obj.width() == 0 || obj.height() == 0) {
     return g_st.whiteTex;
   }
   // Check if this address is an EFB copy target
@@ -967,6 +969,7 @@ GLuint resolve_texture(GXTexMapID id) {
     apply_sampler(it->second, obj);
     return it->second.colorTex;
   }
+  if (!obj.data) return g_st.whiteTex;
 
   const bool isPal = is_palette_format(obj.format());
   const GXTlutObj_* tlutObj = (isPal && obj.tlut < MaxTluts) ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
@@ -1573,11 +1576,12 @@ void copy_tex(const void* dest, bool clear) noexcept {
   const auto t0 = std::chrono::steady_clock::now();
   const auto& srcTarget = active_target();
   auto& g = g_st.gl;
-  if (dest && g_gxState.texCopyDstWidth > 0 && g_gxState.texCopyDstHeight > 0 && !is_depth_format(g_gxState.texCopyFmt)) {
+  if (g_gxState.texCopyDstWidth > 0 && g_gxState.texCopyDstHeight > 0 && !is_depth_format(g_gxState.texCopyFmt)) {
     auto& dst = g_st.copyTargets[dest];
     if (ensure_fbo(dst, g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, false)) {
-      const float sx = static_cast<float>(srcTarget.width) / std::max(1.0f, g_gxState.logicalViewport.width);
-      const float sy = static_cast<float>(srcTarget.height) / std::max(1.0f, g_gxState.logicalViewport.height);
+      // Offscreen bloom copy rectangles are already in target pixels.
+      const float sx = g_st.inOffscreen ? 1.0f : static_cast<float>(srcTarget.width) / std::max(1.0f, g_gxState.logicalViewport.width);
+      const float sy = g_st.inOffscreen ? 1.0f : static_cast<float>(srcTarget.height) / std::max(1.0f, g_gxState.logicalViewport.height);
       const GLint x0 = std::clamp(static_cast<GLint>(std::round(g_gxState.texCopySrc.x * sx)), 0, static_cast<GLint>(srcTarget.width));
       const GLint x1 = std::clamp(static_cast<GLint>(std::round((g_gxState.texCopySrc.x + g_gxState.texCopySrc.width) * sx)), 0, static_cast<GLint>(srcTarget.width));
       // OpenGL FBO Y=0 is bottom, GX Y=0 is top
@@ -1839,6 +1843,10 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   // the key so enabling it later cannot reuse programs built for another channel setup.
   addKey(g_gxState.numChans);
   addKey(g_gxState.colorChannelConfig);
+  for (int i = 0; i < 4; ++i) {
+    const bool fromVertex = g_gxState.colorChannelConfig[i].matSrc == GX_SRC_VTX;
+    addKey(fromVertex);
+  }
   for (int i = 0; i < 8; ++i) { addKey(hasTex[i]); addKey(texComps[i]); }
   const uint8_t texGenCount = std::min<uint8_t>(g_gxState.numTexGens, 8);
   addKey(texGenCount);
@@ -1857,7 +1865,9 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     addKey(t.channelId); addKey(t.texMapId); addKey(t.texCoordId);
   }
   addKey(g_gxState.tevSwapTable); addKey(g_gxState.fog.type);
-  const bool alphaEnabled = static_cast<bool>(g_gxState.alphaCompare);
+  const auto& alpha = g_gxState.alphaCompare;
+  const bool alphaEnabled = !(alpha.comp0 == GX_ALWAYS && alpha.comp1 == GX_ALWAYS &&
+                              (alpha.op == GX_AOP_AND || alpha.op == GX_AOP_OR));
   addKey(alphaEnabled);
   if (alphaEnabled) { addKey(g_gxState.alphaCompare.comp0); addKey(g_gxState.alphaCompare.comp1); addKey(g_gxState.alphaCompare.op); }
   const uint64_t key = XXH64_digest(&hash);
@@ -1920,6 +1930,11 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   // Keep lighting off in shader key (gx-gles lighting.cpp bakes dynamic floats as literals,
   // which causes per-frame shader recompilation); pass material colors via u_matColor[2] instead.
   xf.lighting = {};
+  xf.lighting.useChannelMatSrc = true;
+  xf.lighting.color0.colorMaterialFromVertex = g_gxState.colorChannelConfig[0].matSrc == GX_SRC_VTX;
+  xf.lighting.color0.alphaMaterialFromVertex = g_gxState.colorChannelConfig[2].matSrc == GX_SRC_VTX;
+  xf.lighting.color1.colorMaterialFromVertex = g_gxState.colorChannelConfig[1].matSrc == GX_SRC_VTX;
+  xf.lighting.color1.alphaMaterialFromVertex = g_gxState.colorChannelConfig[3].matSrc == GX_SRC_VTX;
 
   // 5. Build gx::TevState
   ::gx::TevState tev{};
@@ -1957,8 +1972,9 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
     tev.swaps[i] = {map_chan(sw.red), map_chan(sw.green), map_chan(sw.blue), map_chan(sw.alpha)};
   }
   tev.fog = map_fog(g_gxState.fog.type);
+  tev.fogOrthographic = (g_gxState.fog.type & 0x08) != 0;
   tev.fogRange = false; // keep prototype fog simple first
-  if (g_gxState.alphaCompare) {
+  if (alphaEnabled) {
     tev.alphaCompare = {map_compare(g_gxState.alphaCompare.comp0), map_compare(g_gxState.alphaCompare.comp1)};
     tev.alphaLogic = map_alpha_op(g_gxState.alphaCompare.op);
   }
@@ -2070,7 +2086,7 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
                 static_cast<GLint>(g_gxState.alphaCompare.ref1));
   }
   if (prog.u_fogParams >= 0 && map_fog(g_gxState.fog.type) != ::gx::FogType::None) {
-    g.Uniform3f(prog.u_fogParams, 100.0f, 10000.0f, 8.0f);
+    g.Uniform3f(prog.u_fogParams, g_gxState.fog.a, g_gxState.fog.b, g_gxState.fog.c);
   }
   if (prog.u_fogColor >= 0 && map_fog(g_gxState.fog.type) != ::gx::FogType::None) {
     const auto& fc = g_gxState.fog.color;
