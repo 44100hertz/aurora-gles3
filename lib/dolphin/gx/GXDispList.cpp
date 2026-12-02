@@ -2,6 +2,7 @@
 #include "__gx.h"
 
 #include "../../gx/fifo.hpp"
+#include "../../gx/gx_gles_direct.hpp"
 
 #include <cstring>
 
@@ -55,6 +56,13 @@ void GXCallDisplayList(const void* data, u32 nbytes) {
   // Flush pending primitives
   if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
     __GXSendFlushPrim();
+  }
+
+  if (!aurora::gx::fifo::in_display_list() && aurora::gx::gles_direct::enabled()) {
+    aurora::gx::fifo::drain();
+    if (aurora::gx::gles_direct::try_draw_display_list(data, nbytes)) {
+      return;
+    }
   }
 
   // Write display list contents to the FIFO
