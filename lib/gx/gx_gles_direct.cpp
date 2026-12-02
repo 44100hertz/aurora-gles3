@@ -308,17 +308,13 @@ struct TexCacheKey {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t format = 0;
-  uint32_t texObjId = 0;
-  uint32_t texDataVersion = 0;
   const void* tlutData = nullptr;
   uint32_t tlutFormat = 0;
-  uint32_t tlutVersion = 0;
 
   bool operator==(const TexCacheKey& o) const = default;
   template <typename H>
   friend H AbslHashValue(H h, const TexCacheKey& k) {
-    return H::combine(std::move(h), k.data, k.width, k.height, k.format, k.texObjId, k.texDataVersion, k.tlutData,
-                      k.tlutFormat, k.tlutVersion);
+    return H::combine(std::move(h), k.data, k.width, k.height, k.format, k.tlutData, k.tlutFormat);
   }
 };
 
@@ -328,6 +324,9 @@ struct CachedTex : SamplerCache {
   GLuint glTex = 0;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t texObjId = 0;
+  uint32_t texDataVersion = 0;
+  uint32_t tlutVersion = 0;
 };
 
 struct FboTarget : SamplerCache {
@@ -1052,7 +1051,7 @@ GLuint resolve_texture(GXTexMapID id) {
       ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
   auto& slotCache = g_st.slotTextures[id];
   const auto& prev = slotCache.obj;
-  if (slotCache.glTex && prev.texObjId == obj.texObjId && prev.texDataVersion == obj.texDataVersion &&
+  if (slotCache.glTex && prev.texDataVersion == obj.texDataVersion &&
       prev.data == obj.data && prev.width() == obj.width() && prev.height() == obj.height() &&
       prev.format() == obj.format() && prev.mode0 == obj.mode0 && prev.tlut == obj.tlut &&
       slotCache.tlutData == (slotTlut ? slotTlut->data : nullptr) &&
@@ -1159,21 +1158,23 @@ GLuint resolve_texture(GXTexMapID id) {
   const bool isPal = is_palette_format(obj.format());
   const GXTlutObj_* tlutObj = (isPal && obj.tlut < MaxTluts) ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
 
+  const uint32_t curTlutVer = tlutObj ? tlutObj->tlutDataVersion : 0u;
   TexCacheKey key{
       .data = obj.data,
       .width = obj.width(),
       .height = obj.height(),
       .format = obj.format(),
-      .texObjId = obj.texObjId,
-      .texDataVersion = obj.texDataVersion,
       .tlutData = tlutObj ? tlutObj->data : nullptr,
       .tlutFormat = tlutObj ? static_cast<uint32_t>(tlutObj->format) : 0u,
-      .tlutVersion = tlutObj ? tlutObj->tlutDataVersion : 0u,
   };
+  CachedTex* existing = nullptr;
   if (auto it = g_st.textures.find(key); it != g_st.textures.end()) {
-    bind_texture(static_cast<int>(id), it->second.glTex);
-    apply_sampler(it->second, obj);
-    return remember(it->second.glTex);
+    if (it->second.texDataVersion == obj.texDataVersion && it->second.tlutVersion == curTlutVer) {
+      bind_texture(static_cast<int>(id), it->second.glTex);
+      apply_sampler(it->second, obj);
+      return remember(it->second.glTex);
+    }
+    existing = &it->second;
   }
 
   g_st.accTexMiss++;
@@ -1229,6 +1230,17 @@ GLuint resolve_texture(GXTexMapID id) {
   }
 
   auto& g = g_st.gl;
+  if (existing && existing->glTex && existing->width == img.width && existing->height == img.height) {
+    bind_texture(static_cast<int>(id), existing->glTex);
+    g.PixelStorei(kGL_UNPACK_ALIGNMENT, 1);
+    g.TexSubImage2D(kGL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(img.width), static_cast<GLsizei>(img.height),
+                    kGL_RGBA, kGL_UNSIGNED_BYTE, img.rgba.data());
+    existing->texObjId = obj.texObjId;
+    existing->texDataVersion = obj.texDataVersion;
+    existing->tlutVersion = curTlutVer;
+    apply_sampler(*existing, obj);
+    return remember(existing->glTex);
+  }
   GLuint glTex = 0;
   g.GenTextures(1, &glTex);
   invalidate_texture_bindings();
@@ -1237,9 +1249,10 @@ GLuint resolve_texture(GXTexMapID id) {
   g.TexImage2D(kGL_TEXTURE_2D, 0, kGL_RGBA8, static_cast<GLsizei>(img.width), static_cast<GLsizei>(img.height), 0,
                kGL_RGBA, kGL_UNSIGNED_BYTE, img.rgba.data());
   CachedTex entry{};
-  entry.glTex = glTex; entry.width = img.width; entry.height = img.height;
+  entry.glTex = glTex; entry.width = img.width; entry.height = img.height; entry.texObjId = obj.texObjId;
+  entry.texDataVersion = obj.texDataVersion; entry.tlutVersion = curTlutVer;
   apply_sampler(entry, obj);
-  g_st.textures.emplace(key, entry);
+  g_st.textures.insert_or_assign(key, entry);
   return remember(glTex);
 }
 
@@ -1856,7 +1869,7 @@ void evict_texture(uint32_t texObjId) noexcept {
   invalidate_texture_bindings();
   g_st.accTexEvict++;
   for (auto it = g_st.textures.begin(); it != g_st.textures.end();) {
-    if (it->first.texObjId == texObjId) {
+    if (it->second.texObjId == texObjId) {
       if (it->second.glTex) g_st.gl.DeleteTextures(1, &it->second.glTex);
       g_st.textures.erase(it++);
     } else {
