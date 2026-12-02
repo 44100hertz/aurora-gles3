@@ -12,6 +12,7 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -37,21 +38,21 @@ inline Image pending, display, write;
 inline bool ready = false;
 inline const Module Log{"aurora::wayland-readback"};
 
-inline double g_publishMsAcc = 0.0;
-inline double g_presentMsAcc = 0.0;
-inline double g_uploadMsAcc = 0.0;
-inline double g_upBufMsAcc = 0.0;
-inline double g_upTexMsAcc = 0.0;
-inline double g_encodeMsAcc = 0.0;
-inline double g_finishMsAcc = 0.0;
-inline double g_submitMsAcc = 0.0;
-inline double g_slotWaitMsAcc = 0.0;
-inline double g_mainFrameMsAcc = 0.0;
-inline double g_afterSubMsAcc = 0.0;
-inline double g_procEvMsAcc = 0.0;
-inline uint32_t g_publishCount = 0;
-inline uint32_t g_splitCountAcc = 0;
-inline uint32_t g_gxDrawCountAcc = 0;
+inline std::atomic<double> g_publishMsAcc = 0.0;
+inline std::atomic<double> g_presentMsAcc = 0.0;
+inline std::atomic<double> g_uploadMsAcc = 0.0;
+inline std::atomic<double> g_upBufMsAcc = 0.0;
+inline std::atomic<double> g_upTexMsAcc = 0.0;
+inline std::atomic<double> g_encodeMsAcc = 0.0;
+inline std::atomic<double> g_finishMsAcc = 0.0;
+inline std::atomic<double> g_submitMsAcc = 0.0;
+inline std::atomic<double> g_slotWaitMsAcc = 0.0;
+inline std::atomic<double> g_mainFrameMsAcc = 0.0;
+inline std::atomic<double> g_afterSubMsAcc = 0.0;
+inline std::atomic<double> g_procEvMsAcc = 0.0;
+inline std::atomic<uint32_t> g_publishCount = 0;
+inline std::atomic<uint32_t> g_splitCountAcc = 0;
+inline std::atomic<uint32_t> g_gxDrawCountAcc = 0;
 
 // ---- Zero-copy EGLImage Wayland presentation ----
 using GLuint = unsigned int;
