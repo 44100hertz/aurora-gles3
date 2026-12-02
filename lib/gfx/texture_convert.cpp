@@ -1,9 +1,5 @@
 #include "texture_convert.hpp"
 
-#ifdef DUSK_GX_GLES_TEXTURES
-#include "gx_gles_texture.hpp"
-#endif
-
 #include "../internal.hpp"
 #include "../gx/gx_fmt.hpp"
 
@@ -579,11 +575,8 @@ static ByteBuffer BuildRGBA8FromBC1(uint32_t width, uint32_t height, uint32_t mi
 ConvertedTexture convert_texture(u32 format, uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
   ZoneScoped;
   ByteBuffer converted;
-#ifdef DUSK_GX_GLES_TEXTURES
-  if (auto pixels = dusk::rg503::decode_texture(format, width, height, mips, data.data(), data.size())) {
-    converted.append(pixels->data(), pixels->size());
-  } else
-#endif
+  // The GX GLES decoder produces RGBA pixels; this path also needs native
+  // integer palette indices and direct-upload PC formats with their own layouts.
   switch (format) {
     DEFAULT_FATAL("convert_texture: unknown texture format {}", format);
   case GX_TF_R8_PC:

@@ -331,18 +331,18 @@ const TextureWithSampler& present_source() noexcept {
 }
 
 const TextureWithSampler& efb_color_for_slot(size_t slot) noexcept {
-  const auto& s = g_frameBufferSlots[slot & 1u];
-  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && s.view) ? s : g_frameBuffer;
+  (void)slot;
+  return g_frameBuffer;
 }
 
 const TextureWithSampler& efb_depth_for_slot(size_t slot) noexcept {
-  const auto& s = g_depthBufferSlots[slot & 1u];
-  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && s.view) ? s : g_depthBuffer;
+  (void)slot;
+  return g_depthBuffer;
 }
 
 wgpu::BindGroup copy_bind_group_for_slot(size_t slot) noexcept {
-  const auto& bg = g_CopyBindGroupSlots[slot & 1u];
-  return (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1 && bg) ? bg : g_CopyBindGroup;
+  (void)slot;
+  return g_CopyBindGroup;
 }
 
 void set_resampler(AuroraSampler sampler) noexcept {
@@ -949,7 +949,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
                                                                             : supportedLimits.maxTextureDimension3D,
         .maxTextureArrayLayers = supportedLimits.maxTextureArrayLayers == 0 ? WGPU_LIMIT_U32_UNDEFINED
                                                                             : supportedLimits.maxTextureArrayLayers,
-        .maxStorageBuffersPerShaderStage = 2,
+        .maxStorageBuffersPerShaderStage = g_gxTextureFetch ? 0u : 2u,
         .minUniformBufferOffsetAlignment =
             supportedLimits.minUniformBufferOffsetAlignment < 64 ? 64 : supportedLimits.minUniformBufferOffsetAlignment,
         .minStorageBufferOffsetAlignment =
@@ -1211,13 +1211,10 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   g_depthBuffer = create_depth_texture(width, height);
   g_frameBufferSlots[0] = g_frameBuffer;
   g_depthBufferSlots[0] = g_depthBuffer;
-  if (g_gxTextureFetch && g_graphicsConfig.msaaSamples == 1) {
-    g_frameBufferSlots[1] = create_render_texture(width, height, true);
-    g_depthBufferSlots[1] = create_depth_texture(width, height);
-  } else {
-    g_frameBufferSlots[1] = {};
-    g_depthBufferSlots[1] = {};
-  }
+  // The EFB persists across frames, including frames which load rather than clear it.
+  // Queue submission order already serializes its GPU uses.
+  g_frameBufferSlots[1] = {};
+  g_depthBufferSlots[1] = {};
   if (g_graphicsConfig.normalBuffer) {
     g_normalBuffer = create_normal_texture(width, height);
   }
