@@ -274,6 +274,8 @@ struct CachedProgram {
   UniformCache<GLint, 16> tevReg, konst;
   UniformCache<GLint, 2> alphaRef;
   UniformCache<GLint, 3> fogColor;
+  UniformCache<float, 16> mvp, modelView;
+  UniformCache<float, 9> nrmMtx;
   UniformCache<float, 3> fogParams;
   UniformCache<float, 8> matColor, ambColor;
   UniformCache<float, 96> texRows;
@@ -336,7 +338,7 @@ struct FboTarget : SamplerCache {
   uint32_t width = 0;
   uint32_t height = 0;
   uint64_t copyVersion = 0;
-  GLuint palTex = 0;
+  GLuint palTex = 0, palFbo = 0, palLutTex = 0;
   uint64_t palCopyVer = 0;
   const void* palTlutData = nullptr;
   uint32_t palTlutFmt = 0, palTlutVer = 0, palNumEntries = 0;
@@ -387,7 +389,9 @@ struct DirectState {
   gfx::ClipRect savedOffscreenSc{};
   bool efbClearedThisFrame = false;
 
-  GLuint vao = 0;
+  GLuint vao = 0, palVao = 0, palProg = 0;
+  GLint palSrc = -1, palLut = -1, palIsC4 = -1, palMaxIdx = -1;
+  GLuint boundIbo = ~GLuint(0);
   std::array<GLuint, 3> vbos{};
   std::array<GLuint, 3> ibos{};
   std::array<GLsync, 3> ringFences{};
@@ -428,7 +432,6 @@ struct DirectState {
   absl::flat_hash_map<uint64_t, CachedDisplayList> dlCache;
   size_t dlCacheBytes = 0;
 
-  std::vector<uint8_t> scratchPalRaw, scratchPalOut;
   std::vector<uint8_t> scratchVtx;
   std::vector<uint16_t> scratchIdx;
 
@@ -544,10 +547,14 @@ void reset_gl_state_cache() {
   g_st.lastProg = nullptr;
   invalidate_texture_bindings();
   g_st.boundFbo = ~GLuint(0);
+  g_st.boundIbo = ~GLuint(0);
   g_st.hasVp = g_st.hasDepthRange = g_st.hasScissor = false;
   g_st.curScissorEnabled = -1;
   g_st.curColorMask = g_st.curDepthTest = g_st.curDepthFunc = g_st.curDepthMask = -1;
   g_st.curBlendMode = g_st.curBlendSrc = g_st.curBlendDst = g_st.curCullMode = -1;
+}
+void bind_ibo(GLuint ibo) {
+  if (g_st.boundIbo != ibo) { g_st.gl.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, ibo); g_st.boundIbo = ibo; }
 }
 void bind_texture(int unit, GLuint tex) {
   auto& g = g_st.gl;
@@ -663,6 +670,8 @@ void destroy_fbo(FboTarget& f) {
   if (f.fbo) g_st.gl.DeleteFramebuffers(1, &f.fbo);
   if (f.colorTex) g_st.gl.DeleteTextures(1, &f.colorTex);
   if (f.palTex) g_st.gl.DeleteTextures(1, &f.palTex);
+  if (f.palLutTex) g_st.gl.DeleteTextures(1, &f.palLutTex);
+  if (f.palFbo) g_st.gl.DeleteFramebuffers(1, &f.palFbo);
   if (f.depthRb) g_st.gl.DeleteRenderbuffers(1, &f.depthRb);
   f = {};
 }
@@ -1044,6 +1053,50 @@ GLint map_gl_filter(GXTexFilter f) noexcept {
   }
 }
 
+GLuint compile_shader(GLenum type, const std::string& src);
+
+bool ensure_palette_program() {
+  if (g_st.palProg) return true;
+  auto& g = g_st.gl;
+  const GLuint vs = compile_shader(kGL_VERTEX_SHADER, R"(#version 320 es
+void main() {
+  vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);
+  gl_Position = vec4(p, 0.0, 1.0);
+})");
+  const GLuint fs = compile_shader(kGL_FRAGMENT_SHADER, R"(#version 320 es
+precision highp float;
+precision highp int;
+uniform sampler2D u_src, u_lut;
+uniform int u_isC4, u_maxIdx;
+out vec4 fragColor;
+void main() {
+  int rawByte = int(texelFetch(u_src, ivec2(gl_FragCoord.xy), 0).r * 255.0 + 0.5);
+  int idx = min(u_isC4 != 0 ? (rawByte >> 4) : rawByte, u_maxIdx);
+  fragColor = texelFetch(u_lut, ivec2(idx, 0), 0);
+})");
+  if (vs && fs) {
+    GLuint prog = g.CreateProgram();
+    g.AttachShader(prog, vs); g.AttachShader(prog, fs); g.LinkProgram(prog);
+    GLint ok = 0; g.GetProgramiv(prog, kGL_LINK_STATUS, &ok);
+    if (ok) {
+      g_st.palProg = prog;
+      g_st.palSrc = g.GetUniformLocation(prog, "u_src");
+      g_st.palLut = g.GetUniformLocation(prog, "u_lut");
+      g_st.palIsC4 = g.GetUniformLocation(prog, "u_isC4");
+      g_st.palMaxIdx = g.GetUniformLocation(prog, "u_maxIdx");
+      g.GenVertexArrays(1, &g_st.palVao);
+    } else {
+      std::array<char, 1024> log{};
+      g.GetProgramInfoLog(prog, static_cast<GLsizei>(log.size()), nullptr, log.data());
+      Log.error("GLES palette program link failed: {}", log.data());
+      g.DeleteProgram(prog);
+    }
+  }
+  if (vs) g.DeleteShader(vs);
+  if (fs) g.DeleteShader(fs);
+  return g_st.palProg != 0;
+}
+
 // ---- Texture lookup / decode via gx-gles ----
 GLuint resolve_texture(GXTexMapID id) {
   const auto& obj = g_gxState.loadedTextures[id];
@@ -1092,49 +1145,80 @@ GLuint resolve_texture(GXTexMapID id) {
       if (!target.palTex || target.palCopyVer != target.copyVersion || target.palTlutData != tlut->data ||
           target.palTlutFmt != static_cast<uint32_t>(tlut->format) || target.palTlutVer != tlut->tlutDataVersion ||
           target.palNumEntries != tlut->numEntries || target.palTexFmt != obj.format()) {
-        const size_t pixels = size_t(target.width) * target.height;
-        auto& raw = g_st.scratchPalRaw;
-        auto& out = g_st.scratchPalOut;
-        raw.resize(pixels * 4);
-        out.resize(pixels * 4);
-        GLint oldReadFbo = 0;
-        g.GetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &oldReadFbo);
-        g.BindFramebuffer(kGL_READ_FRAMEBUFFER, target.fbo);
-        // The copy blit already places the GX top row at GL row zero.
-        g.ReadPixels(0, 0, target.width, target.height, kGL_RGBA, kGL_UNSIGNED_BYTE, raw.data());
-        g.BindFramebuffer(kGL_READ_FRAMEBUFFER, static_cast<GLuint>(oldReadFbo));
-        const auto* palette = static_cast<const uint8_t*>(tlut->data);
-        const auto expand = [](unsigned value, unsigned max) { return static_cast<uint8_t>((value * 255) / max); };
-        for (size_t i = 0; i < pixels; ++i) {
-          const uint32_t idx = std::min<uint32_t>(obj.format() == GX_TF_C4 ? raw[i * 4] >> 4 : raw[i * 4],
-                                                  tlut->numEntries - 1);
-          const uint16_t v = read_u16(palette + idx * 2, false);
-          auto* rgba = out.data() + i * 4;
-          if (tlut->format == GX_TL_IA8) {
-            rgba[0] = rgba[1] = rgba[2] = v & 0xff; rgba[3] = v >> 8;
-          } else if (tlut->format == GX_TL_RGB565) {
-            rgba[0] = expand((v >> 11) & 31, 31); rgba[1] = expand((v >> 5) & 63, 63);
-            rgba[2] = expand(v & 31, 31); rgba[3] = 255;
-          } else if (v & 0x8000) {
-            rgba[0] = expand((v >> 10) & 31, 31); rgba[1] = expand((v >> 5) & 31, 31);
-            rgba[2] = expand(v & 31, 31); rgba[3] = 255;
-          } else {
-            rgba[0] = expand((v >> 8) & 15, 15); rgba[1] = expand((v >> 4) & 15, 15);
-            rgba[2] = expand(v & 15, 15); rgba[3] = expand((v >> 12) & 7, 7);
+        if (tlut->numEntries > 256 || !ensure_palette_program()) return fallback("palette pass unavailable");
+        const auto savedTextures = g_st.boundTex;
+        const bool lutChanged = !target.palLutTex || target.palTlutData != tlut->data ||
+            target.palTlutFmt != static_cast<uint32_t>(tlut->format) ||
+            target.palTlutVer != tlut->tlutDataVersion || target.palNumEntries != tlut->numEntries;
+        if (lutChanged) {
+          std::vector<uint8_t> out(size_t(tlut->numEntries) * 4);
+          const auto* palette = static_cast<const uint8_t*>(tlut->data);
+          const auto expand = [](unsigned value, unsigned max) { return static_cast<uint8_t>((value * 255) / max); };
+          for (size_t i = 0; i < tlut->numEntries; ++i) {
+            const uint16_t v = read_u16(palette + i * 2, false);
+            auto* rgba = out.data() + i * 4;
+            if (tlut->format == GX_TL_IA8) {
+              rgba[0] = rgba[1] = rgba[2] = v & 0xff; rgba[3] = v >> 8;
+            } else if (tlut->format == GX_TL_RGB565) {
+              rgba[0] = expand((v >> 11) & 31, 31); rgba[1] = expand((v >> 5) & 63, 63);
+              rgba[2] = expand(v & 31, 31); rgba[3] = 255;
+            } else if (v & 0x8000) {
+              rgba[0] = expand((v >> 10) & 31, 31); rgba[1] = expand((v >> 5) & 31, 31);
+              rgba[2] = expand(v & 31, 31); rgba[3] = 255;
+            } else {
+              rgba[0] = expand((v >> 8) & 15, 15); rgba[1] = expand((v >> 4) & 15, 15);
+              rgba[2] = expand(v & 15, 15); rgba[3] = expand((v >> 12) & 7, 7);
+            }
+          }
+          if (!target.palLutTex) g.GenTextures(1, &target.palLutTex);
+          bind_texture(1, target.palLutTex);
+          g.TexParameteri(kGL_TEXTURE_2D, kGL_TEXTURE_MIN_FILTER, kGL_NEAREST);
+          g.TexParameteri(kGL_TEXTURE_2D, kGL_TEXTURE_MAG_FILTER, kGL_NEAREST);
+          g.TexParameteri(kGL_TEXTURE_2D, kGL_TEXTURE_WRAP_S, kGL_CLAMP_TO_EDGE);
+          g.TexParameteri(kGL_TEXTURE_2D, kGL_TEXTURE_WRAP_T, kGL_CLAMP_TO_EDGE);
+          g.PixelStorei(kGL_UNPACK_ALIGNMENT, 1);
+          g.TexImage2D(kGL_TEXTURE_2D, 0, kGL_RGBA8, tlut->numEntries, 1, 0, kGL_RGBA, kGL_UNSIGNED_BYTE, out.data());
+        }
+        if (!target.palTex) {
+          g.GenTextures(1, &target.palTex);
+          bind_texture(0, target.palTex);
+          g.TexImage2D(kGL_TEXTURE_2D, 0, kGL_RGBA8, target.width, target.height, 0, kGL_RGBA, kGL_UNSIGNED_BYTE, nullptr);
+          g.GenFramebuffers(1, &target.palFbo);
+          g.BindFramebuffer(kGL_FRAMEBUFFER, target.palFbo);
+          g.FramebufferTexture2D(kGL_FRAMEBUFFER, kGL_COLOR_ATTACHMENT0, kGL_TEXTURE_2D, target.palTex, 0);
+          if (g.CheckFramebufferStatus(kGL_FRAMEBUFFER) != kGL_FRAMEBUFFER_COMPLETE) {
+            Log.error("GLES palette framebuffer incomplete");
+            g.BindFramebuffer(kGL_FRAMEBUFFER, active_target().fbo);
+            g_st.boundFbo = active_target().fbo;
+            g.DeleteFramebuffers(1, &target.palFbo); target.palFbo = 0;
+            g.DeleteTextures(1, &target.palTex); target.palTex = 0;
+            invalidate_texture_bindings();
+            for (int unit = 0; unit < 2; ++unit)
+              if (savedTextures[unit] != ~GLuint(0)) bind_texture(unit, savedTextures[unit]);
+            return fallback("palette framebuffer incomplete");
           }
         }
-        const bool allocate = !target.palTex;
-        if (allocate) g.GenTextures(1, &target.palTex);
-        g_st.boundTex[id] = ~GLuint(0);
-        bind_texture(static_cast<int>(id), target.palTex);
-        g.PixelStorei(kGL_UNPACK_ALIGNMENT, 1);
-        if (allocate) {
-          g.TexImage2D(kGL_TEXTURE_2D, 0, kGL_RGBA8, target.width, target.height, 0, kGL_RGBA,
-                       kGL_UNSIGNED_BYTE, out.data());
-        } else {
-          g.TexSubImage2D(kGL_TEXTURE_2D, 0, 0, 0, target.width, target.height, kGL_RGBA,
-                          kGL_UNSIGNED_BYTE, out.data());
-        }
+        g.BindFramebuffer(kGL_FRAMEBUFFER, target.palFbo);
+        g.Viewport(0, 0, target.width, target.height);
+        g.Disable(kGL_SCISSOR_TEST); g.Disable(kGL_BLEND); g.Disable(kGL_DEPTH_TEST); g.Disable(kGL_CULL_FACE);
+        g.ColorMask(kGL_TRUE, kGL_TRUE, kGL_TRUE, kGL_TRUE);
+        const GLuint prevProg = g_st.boundProgram;
+        g.UseProgram(g_st.palProg);
+        bind_texture(0, target.colorTex); bind_texture(1, target.palLutTex);
+        g.Uniform1i(g_st.palSrc, 0); g.Uniform1i(g_st.palLut, 1);
+        g.Uniform1i(g_st.palIsC4, obj.format() == GX_TF_C4); g.Uniform1i(g_st.palMaxIdx, tlut->numEntries - 1);
+        g.BindVertexArray(g_st.palVao);
+        g.DrawArrays(kGL_TRIANGLES, 0, 3);
+        g.BindVertexArray(g_st.vao);
+        g.BindFramebuffer(kGL_FRAMEBUFFER, active_target().fbo);
+        g_st.boundFbo = active_target().fbo;
+        if (prevProg) g.UseProgram(prevProg);
+        g_st.boundProgram = prevProg; g_st.lastProg = nullptr;
+        g_st.hasVp = false; g_st.curScissorEnabled = -1;
+        g_st.curBlendMode = g_st.curDepthTest = g_st.curCullMode = g_st.curColorMask = -1;
+        for (int unit = 0; unit < 2; ++unit)
+          if (savedTextures[unit] != ~GLuint(0)) bind_texture(unit, savedTextures[unit]);
+        g_st.activeTexUnit = -1;
         target.palCopyVer = target.copyVersion;
         target.palTlutData = tlut->data;
         target.palTlutFmt = static_cast<uint32_t>(tlut->format);
@@ -1559,6 +1643,7 @@ bool initialize(SDL_Window* window) noexcept {
 }
 
 void clear_dl_cache() {
+  g_st.boundIbo = ~GLuint(0);
   auto& g = g_st.gl;
   for (auto& [_, dl] : g_st.dlCache) {
     if (dl.vbo) g.DeleteBuffers(1, &dl.vbo);
@@ -1569,6 +1654,9 @@ void clear_dl_cache() {
 }
 
 void shutdown() noexcept {
+  if (g_st.palProg) g_st.gl.DeleteProgram(g_st.palProg);
+  if (g_st.palVao) g_st.gl.DeleteVertexArrays(1, &g_st.palVao);
+  g_st.palProg = g_st.palVao = 0;
   if (!g_st.initialized) return;
   auto& g = g_st.gl;
   if (g_st.diskCacheDirty) save_disk_cache();
@@ -1675,6 +1763,7 @@ void begin_frame() noexcept {
     g_st.ringVboCapacity[g_st.ringIdx] = g_st.vboCapacity;
   }
   gl.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[g_st.ringIdx]);
+  g_st.boundIbo = g_st.ibos[g_st.ringIdx];
   if (!g_st.persistent && (!reusable || g_st.ringIboCapacity[g_st.ringIdx] < g_st.iboCapacity)) {
     gl.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(g_st.iboCapacity), nullptr, kGL_STREAM_DRAW);
     g_st.ringIboCapacity[g_st.ringIdx] = g_st.iboCapacity;
@@ -2044,11 +2133,13 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
                            size_t& slotCapacity, GLuint& buffer, uint8_t*& mapped) -> bool {
     if (offset + bytes <= slotCapacity && (!g_st.persistent || mapped)) return true;
     ++g_st.accVboOvfl; ++g_st.frameVboOvfl;
+    if (target == kGL_ELEMENT_ARRAY_BUFFER) bind_ibo(buffer);
     capacity = std::max(capacity * 2, bytes);
     offset = 0;
     if (g_st.persistent) {
       if (mapped) g.UnmapBuffer(target);
       g.DeleteBuffers(1, &buffer); g.GenBuffers(1, &buffer); g.BindBuffer(target, buffer);
+      if (target == kGL_ELEMENT_ARRAY_BUFFER) g_st.boundIbo = buffer;
       constexpr GLbitfield flags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT | kGL_MAP_COHERENT_BIT;
       g.BufferStorageEXT(target, capacity, nullptr, flags);
       mapped = static_cast<uint8_t*>(g.MapBufferRange(target, 0, capacity, flags));
@@ -2353,7 +2444,7 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
   build_gl_proj(glProj);
   if (hasPnMtx) {
     transpose_matrices(glProj, 4);
-    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, glProj);
+    if (prog.u_mvp >= 0 && prog.mvp.changed(glProj)) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, glProj);
     if (prog.u_posPalette >= 0) {
       std::array<float, 16 * 10> pal{};
       for (int i = 0; i < 10; ++i) mat3x4_to_mat4(g_gxState.pnMtx[i].pos, pal.data() + i * 16);
@@ -2374,16 +2465,16 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
       float mvT[16];
       std::memcpy(mvT, mv, sizeof(mvT));
       transpose_matrices(mvT, 4);
-      g.UniformMatrix4fv(prog.u_modelView, 1, kGL_FALSE, mvT);
+      if (prog.modelView.changed(mvT)) g.UniformMatrix4fv(prog.u_modelView, 1, kGL_FALSE, mvT);
     }
     mat4_mul(glProj, mv, mvp);
     transpose_matrices(mvp, 4);
-    if (prog.u_mvp >= 0) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, mvp);
+    if (prog.u_mvp >= 0 && prog.mvp.changed(mvp)) g.UniformMatrix4fv(prog.u_mvp, 1, kGL_FALSE, mvp);
     if (prog.u_nrmMtx >= 0) {
       float nm[9];
       mat3x4_to_mat3(g_gxState.pnMtx[cur].nrm, nm);
       transpose_matrices(nm, 3);
-      g.UniformMatrix3fv(prog.u_nrmMtx, 1, kGL_FALSE, nm);
+      if (prog.nrmMtx.changed(nm)) g.UniformMatrix3fv(prog.u_nrmMtx, 1, kGL_FALSE, nm);
     }
   }
 
@@ -2493,6 +2584,8 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
     }
   }
 
+  if (g_st.boundProgram != prog.program) { g.UseProgram(prog.program); g_st.boundProgram = prog.program; }
+
   // 8. Apply fixed-function GLES state
   const auto& vp = g_gxState.renderViewport;
   const GLint vpY = static_cast<GLint>(tgt.height) - static_cast<GLint>(std::round(vp.top + vp.height));
@@ -2578,6 +2671,7 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
         std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
       } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
       if (!drawArrays) {
+        bind_ibo(g_st.ibos[slot]);
         if (void* ip = g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
           std::memcpy(ip, outIdx, iBytes); g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
         } else g.BufferSubData(kGL_ELEMENT_ARRAY_BUFFER, iOff, iBytes, outIdx);
@@ -2617,9 +2711,8 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
   if (separateFormat) g.BindVertexBuffer(0, drawVbo, static_cast<GLintptr>(drawVOff), static_cast<GLsizei>(outStride));
 
   if (staticDl) {
-    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, staticDl->ibo);
+    bind_ibo(staticDl->ibo);
     g.DrawElements(kGL_TRIANGLES, staticDl->indexCount, kGL_UNSIGNED_SHORT, nullptr);
-    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[slot]);
     if (!separateFormat) g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[slot]);
   } else {
     const GLenum glMode = prim == GX_LINES ? kGL_LINES : prim == GX_LINESTRIP ? kGL_LINE_STRIP :
@@ -2627,8 +2720,8 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
                           drawArrays && prim == GX_TRIANGLESTRIP ? 0x0005 :
                           drawArrays && prim == GX_TRIANGLEFAN ? 0x0006 : kGL_TRIANGLES;
     if (drawArrays) g.DrawArrays(glMode, 0, vtxCount);
-    else g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
-                        reinterpret_cast<const void*>(iOff));
+    else { bind_ibo(g_st.ibos[slot]); g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
+                        reinterpret_cast<const void*>(iOff)); }
     g_st.vboOffset = vOff + ((vBytes + 15u) & ~size_t(15u));
     g_st.iboOffset = iOff + ((iBytes + 15u) & ~size_t(15u));
   }
@@ -2909,11 +3002,13 @@ bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
   g.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vBytes), vDst, kGL_STATIC_DRAW);
   g.GenBuffers(1, &dl.ibo);
   g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, dl.ibo);
+  g_st.boundIbo = dl.ibo;
   g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(iBytes), iDst, kGL_STATIC_DRAW);
   // Restore active ring bindings
   const auto slot = g_st.ringIdx;
   g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[slot]);
   g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[slot]);
+  g_st.boundIbo = g_st.ibos[slot];
 
   dl.vtxCount = totalVtx;
   dl.indexCount = static_cast<GLsizei>(idxPos);
