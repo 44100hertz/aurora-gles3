@@ -30,7 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include <SDL3/SDL_hints.h>
 #include <tracy/Tracy.hpp>
 #include <magic_enum.hpp>
 
@@ -795,9 +794,10 @@ void end_frame(EndFrameCallback callback) {
         const wgpu::Extent3D extent{GxWordTextureWidth, static_cast<uint32_t>(size / GxWordTextureRowBytes), 1};
         g_queue.WriteTexture(&dst, bytes.data(), size, &layout, &extent);
       };
-      if (!webgpu::g_gxTextureFetch || packet.usesVertexBuffer) {
-        writeBuf(g_resources.vertexBuffer, packet.verts);
-      }
+      // Custom draws and encoder tasks can consume these buffers without going
+      // through GX (or marking the vertex buffer as used).
+      if (g_resources.vertexBuffer) writeBuf(g_resources.vertexBuffer, packet.verts);
+      if (g_resources.storageBuffer) writeBuf(g_resources.storageBuffer, packet.storage);
       writeBuf(g_resources.uniformBuffer, packet.uniforms);
       writeBuf(g_resources.indexBuffer, packet.indices);
       const auto upBufT1 = std::chrono::steady_clock::now();
@@ -870,10 +870,9 @@ void end_frame(EndFrameCallback callback) {
     } else {
       map_staging_buffer(stagingSlot, true);
     }
-    static const bool skipProcEvents = SDL_GetHintBoolean("AURORA_SKIP_PROC_EVENTS", true);
-    if (!g_useCpuStaging || !skipProcEvents) {
-      process_events();
-    }
+    // CPU staging does not map asynchronously, but other Dawn callbacks still
+    // need event processing even when the render worker never goes idle.
+    process_events();
     const auto peT1 = std::chrono::steady_clock::now();
     webgpu::wayland_readback::g_procEvMsAcc += std::chrono::duration<double, std::milli>(peT1 - peT0).count();
   });

@@ -282,18 +282,38 @@ wgpu::RenderPipeline get_dummy_barrier_pipeline(const RenderTargetLayout& layout
   return pipe;
 }
 
+int pass_draw_cap() {
+  static const int cap = [] {
+    if (const char* s = SDL_GetHint("AURORA_GX_PASS_CAP")) return std::atoi(s);
+    return 0;
+  }();
+  return webgpu::g_gxTextureFetch ? cap : 0;
+}
+
+size_t pass_draw_count(const RenderPass& info) {
+  return std::count_if(info.commands.begin(), info.commands.end(), [](const auto& cmd) {
+    return cmd.type == CommandType::Draw && cmd.data.draw.encoder != nullptr;
+  });
+}
+
+void set_segment_stores(const RenderPass& info,
+                        std::array<wgpu::RenderPassColorAttachment, MaxColorAttachments>& attachments,
+                        wgpu::RenderPassDepthStencilAttachment& depth, bool intermediate) {
+  for (uint32_t i = 0; i < info.colorAttachmentCount; ++i) {
+    attachments[i].storeOp = intermediate ? wgpu::StoreOp::Store : info.colorAttachments[i].storeOp;
+  }
+  if (info.hasDepth) depth.depthStoreOp = intermediate ? wgpu::StoreOp::Store : info.depthStoreOp;
+  if (info.hasStencil) depth.stencilStoreOp = intermediate ? wgpu::StoreOp::Store : info.stencilStoreOp;
+}
+
 void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
                  const wgpu::RenderPassDescriptor& initialDesc,
                  std::array<wgpu::RenderPassColorAttachment, MaxColorAttachments>& attachments,
                  wgpu::RenderPassDepthStencilAttachment& depthStencilAttachment,
                  FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
-  static const int maxDrawsPerPass = [] {
-    if (const char* s = SDL_GetHint("AURORA_GX_PASS_CAP")) {
-      return std::atoi(s);
-    }
-    return 0;
-  }();
+  const int maxDrawsPerPass = pass_draw_cap();
+  size_t remainingDraws = pass_draw_count(passInfo);
   const auto passLayout = passInfo.target_layout();
   g_currentPassLayout = &passLayout;
   g_prevGxPipeline = 0;
@@ -348,7 +368,12 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
       auto& draw = cmd.data.draw;
       if (draw.encoder != nullptr) {
         if (webgpu::g_gxTextureFetch && maxDrawsPerPass > 0 && drawsInPass >= maxDrawsPerPass) {
+#ifdef AURORA_GFX_DEBUG_GROUPS
+          for (size_t i = 0; i < lastDebugGroupStack.size(); ++i) pass.PopDebugGroup();
+#endif
           pass.End();
+          set_segment_stores(passInfo, attachments, depthStencilAttachment,
+                             remainingDraws > static_cast<size_t>(maxDrawsPerPass));
           for (uint32_t i = 0; i < passInfo.colorAttachmentCount; ++i) {
             attachments[i].loadOp = wgpu::LoadOp::Load;
           }
@@ -356,7 +381,13 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
             if (passInfo.hasDepth) depthStencilAttachment.depthLoadOp = wgpu::LoadOp::Load;
             if (passInfo.hasStencil) depthStencilAttachment.stencilLoadOp = wgpu::LoadOp::Load;
           }
-          pass = encoder.BeginRenderPass(&initialDesc);
+          auto continuationDesc = initialDesc;
+          // The original timestamp query slots may only be written once.
+          continuationDesc.timestampWrites = nullptr;
+          pass = encoder.BeginRenderPass(&continuationDesc);
+#ifdef AURORA_GFX_DEBUG_GROUPS
+          for (const auto& group : lastDebugGroupStack) pass.PushDebugGroup(group.c_str());
+#endif
           g_currentPipeline = nullptr;
           g_prevGxPipeline = 0;
           gx::reset_pass_state(false);
@@ -366,12 +397,18 @@ void render_pass(wgpu::CommandEncoder& encoder, wgpu::RenderPassEncoder& pass,
           if (hasScissor) apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
           drawsInPass = 0;
         }
+        --remainingDraws;
         g_lastDrawWasGx = false;
         draw.encoder(draw.payload.data(), pass, passInfo);
         drawsInPass++;
         if (!g_lastDrawWasGx) {
           g_prevGxPipeline = 0;
+          g_currentPipeline = nullptr;
           gx::reset_pass_state(false);
+          pass.SetBindGroup(0, current_static_bg());
+          pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
+          if (hasViewport) apply_viewport(pass, currentViewport);
+          if (hasScissor) apply_scissor(pass, currentScissor, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
         }
       }
     } break;
@@ -479,6 +516,9 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       .timestampWrites = webgpu::gpu_prof::pass_writes(label),
   };
 
+  const int cap = pass_draw_cap();
+  set_segment_stores(passInfo, attachments, depthStencilAttachment,
+                     cap > 0 && pass_draw_count(passInfo) > static_cast<size_t>(cap));
   auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
   render_pass(cmd, pass, renderPassDescriptor, attachments, depthStencilAttachment, frame, passInfo);
   pass.End();
@@ -642,12 +682,22 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
       const auto& item = *op.textureUploads[i];
       const uint32_t copyBytesPerRow = AURORA_ALIGN(item.layout.bytesPerRow, 256);
       if (use_cpu_staging() && !item.buffer) {
-        const wgpu::TexelCopyBufferLayout layout{
-            .bytesPerRow = copyBytesPerRow,
-            .rowsPerImage = item.layout.rowsPerImage,
-        };
+        // Queue writes would execute before all commands in this encoder, including
+        // earlier render passes. Snapshot only this upload into a mapped copy source.
+        const uint64_t size = uint64_t{copyBytesPerRow} * item.layout.rowsPerImage;
+        const wgpu::BufferDescriptor desc{.label = "CPU texture upload",
+                                          .usage = wgpu::BufferUsage::CopySrc,
+                                          .size = size,
+                                          .mappedAtCreation = true};
+        auto staging = g_device.CreateBuffer(&desc);
         const uint8_t* src = cpu_staging_data(frame.stagingBuffer) + TextureUploadStagingOffset + item.layout.offset;
-        g_queue.WriteTexture(&item.tex, src, uint64_t{copyBytesPerRow} * item.layout.rowsPerImage, &layout, &item.size);
+        std::memcpy(staging.GetMappedRange(0, size), src, size);
+        staging.Unmap();
+        const wgpu::TexelCopyBufferInfo buf{
+            .layout = {.bytesPerRow = copyBytesPerRow, .rowsPerImage = item.layout.rowsPerImage},
+            .buffer = staging,
+        };
+        cmd.CopyBufferToTexture(&buf, &item.tex, &item.size);
       } else {
         const wgpu::TexelCopyBufferInfo buf{
             .layout =
