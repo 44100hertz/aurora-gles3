@@ -179,13 +179,17 @@ inline void destroy_egl_slots_locked() {
     }
     s.wgpuTex = {};
   }
+  // EGLImages do not require a current context to destroy. Drop them even if
+  // the window/context can no longer be made current.
+  for (auto& s : g_eglSlots) {
+    if (s.eglImg && fnEglDestroyImageKHR) {
+      fnEglDestroyImageKHR(g_eglDisplay, s.eglImg);
+      s.eglImg = nullptr;
+    }
+  }
   auto* win = window::get_sdl_window();
   if (win && g_sdlGlCtx && SDL_GL_MakeCurrent(win, g_sdlGlCtx)) {
     for (auto& s : g_eglSlots) {
-      if (s.eglImg && fnEglDestroyImageKHR) {
-        fnEglDestroyImageKHR(g_eglDisplay, s.eglImg);
-        s.eglImg = nullptr;
-      }
       if (s.glFbo && fnGlDeleteFramebuffers) {
         fnGlDeleteFramebuffers(1, &s.glFbo);
         s.glFbo = 0;
@@ -197,6 +201,12 @@ inline void destroy_egl_slots_locked() {
     }
     fnGlFinish();
     SDL_GL_MakeCurrent(nullptr, nullptr);
+  } else {
+    // Context destruction will reclaim the GL objects; never reuse their names.
+    for (auto& s : g_eglSlots) {
+      s.glFbo = 0;
+      s.glTex = 0;
+    }
   }
   g_eglWidth = 0;
   g_eglHeight = 0;
@@ -338,10 +348,15 @@ inline void publish() {
   const auto t0 = std::chrono::steady_clock::now();
   if (g_eglZeroCopy) {
     const uint32_t curIdx = g_eglWriteIdx;
+    wgpu::QueueWorkDoneStatus result = wgpu::QueueWorkDoneStatus::CallbackCancelled;
     auto future = g_queue.OnSubmittedWorkDone(
-        wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+        wgpu::CallbackMode::WaitAnyOnly, [&](wgpu::QueueWorkDoneStatus status, wgpu::StringView) { result = status; });
     if (g_instance.WaitAny(future, UINT64_MAX) != wgpu::WaitStatus::Success) {
-      Log.warn("Wayland EGL: failed to wait for rendering");
+      Log.fatal("Wayland EGL: failed to wait for rendering");
+      return;
+    }
+    if (result != wgpu::QueueWorkDoneStatus::Success) {
+      Log.warn("Wayland EGL: rendering did not complete successfully");
       return;
     }
     {
@@ -370,7 +385,13 @@ inline void publish() {
   write.height = height;
   write.pitch = pitch;
   write.pixels.resize(size);
-  std::memcpy(write.pixels.data(), readback.GetConstMappedRange(0, size), size);
+  const auto* mapped = readback.GetConstMappedRange(0, size);
+  if (!mapped) {
+    Log.warn("Could not access the mapped Wayland presentation frame");
+    readback.Unmap();
+    return;
+  }
+  std::memcpy(write.pixels.data(), mapped, size);
   readback.Unmap();
   const auto t1 = std::chrono::steady_clock::now();
   g_publishMsAcc += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -503,12 +524,13 @@ inline void shutdown() {
     g_eglDisplay = nullptr;
     g_eglContext = nullptr;
     g_eglZeroCopy = false;
+    target = {};
+    readback = {};
+    std::lock_guard lock{pendingMutex};
+    pending = {};
+    write = {};
+    display = {};
+    ready = false;
   }
-  target = {};
-  readback = {};
-  pending = {};
-  write = {};
-  display = {};
-  ready = false;
 }
 } // namespace aurora::webgpu::wayland_readback
