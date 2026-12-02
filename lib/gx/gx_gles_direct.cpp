@@ -23,6 +23,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -134,6 +137,8 @@ constexpr GLenum kGL_VERTEX_SHADER = 0x8B31;
 constexpr GLenum kGL_FRAGMENT_SHADER = 0x8B30;
 constexpr GLenum kGL_COMPILE_STATUS = 0x8B81;
 constexpr GLenum kGL_LINK_STATUS = 0x8B82;
+constexpr GLenum kGL_PROGRAM_BINARY_LENGTH = 0x8741;
+constexpr GLenum kGL_PROGRAM_BINARY_RETRIEVABLE_HINT = 0x8257;
 constexpr GLenum kGL_FRAMEBUFFER = 0x8D40;
 constexpr GLenum kGL_READ_FRAMEBUFFER = 0x8CA8;
 constexpr GLenum kGL_DRAW_FRAMEBUFFER = 0x8CA9;
@@ -191,6 +196,9 @@ struct GLProcs {
   GLuint (*CreateProgram)() = nullptr;
   void (*AttachShader)(GLuint, GLuint) = nullptr;
   void (*LinkProgram)(GLuint) = nullptr;
+  void (*GetProgramBinary)(GLuint, GLsizei, GLsizei*, GLenum*, void*) = nullptr;
+  void (*ProgramBinary)(GLuint, GLenum, const void*, GLsizei) = nullptr;
+  void (*ProgramParameteri)(GLuint, GLenum, GLint) = nullptr;
   void (*GetProgramiv)(GLuint, GLenum, GLint*) = nullptr;
   void (*GetProgramInfoLog)(GLuint, GLsizei, GLsizei*, GLchar*) = nullptr;
   void (*DeleteProgram)(GLuint) = nullptr;
@@ -295,6 +303,11 @@ struct FboTarget : SamplerCache {
   uint32_t height = 0;
 };
 
+struct DiskBinary {
+  GLenum format = 0;
+  std::vector<uint8_t> data;
+};
+
 struct DirectState {
   GLProcs gl{};
   SDL_Window* window = nullptr;
@@ -302,6 +315,11 @@ struct DirectState {
   bool initialized = false;
   uint32_t winWidth = 960;
   uint32_t winHeight = 544;
+  float scale = 0.667f;
+  bool directFb = false;
+  uint64_t driverHash = 0;
+  bool diskCacheDirty = false;
+  absl::flat_hash_map<uint64_t, DiskBinary> diskBinaries;
 
   FboTarget efb{};
   FboTarget offscreen{};
@@ -378,6 +396,70 @@ struct DirectState {
 };
 
 DirectState g_st;
+
+uint32_t scaled_size(uint32_t size) {
+  return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
+}
+
+std::string disk_cache_path() {
+  return std::string(g_config.cachePath ? g_config.cachePath : "/tmp") + "/gx_gles_progs.bin";
+}
+
+template <typename T> bool read_value(std::istream& in, T& value) {
+  return static_cast<bool>(in.read(reinterpret_cast<char*>(&value), sizeof(value)));
+}
+template <typename T> void write_value(std::ostream& out, const T& value) {
+  out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+void load_disk_cache() {
+  auto& g = g_st.gl;
+  std::string driver;
+  for (GLenum name : {kGL_VENDOR, kGL_RENDERER, kGL_VERSION}) {
+    const char* s = reinterpret_cast<const char*>(g.GetString(name));
+    if (!s) return;
+    driver += s;
+  }
+  g_st.driverHash = XXH64(driver.data(), driver.size(), 0);
+  if (!g.ProgramBinary) return;
+  std::ifstream in(disk_cache_path(), std::ios::binary);
+  uint32_t magic, version, count;
+  uint64_t hash;
+  if (!read_value(in, magic) || !read_value(in, version) || !read_value(in, hash) || !read_value(in, count) ||
+      magic != 0x47584742 || version != 1 || hash != g_st.driverHash || count > 65536) return;
+  // Reject truncated or unreasonably large caches before allocating binary data.
+  in.seekg(0, std::ios::end);
+  const auto end = in.tellg();
+  in.seekg(20, std::ios::beg);
+  absl::flat_hash_map<uint64_t, DiskBinary> binaries;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint64_t key;
+    uint32_t format, size;
+    if (!read_value(in, key) || !read_value(in, format) || !read_value(in, size) || size == 0 ||
+        size > 64 * 1024 * 1024 || in.tellg() < 0 || end - in.tellg() < static_cast<std::streamoff>(size)) return;
+    DiskBinary bin{format, std::vector<uint8_t>(size)};
+    if (!in.read(reinterpret_cast<char*>(bin.data.data()), size)) return;
+    binaries[key] = std::move(bin);
+  }
+  g_st.diskBinaries = std::move(binaries);
+}
+
+void save_disk_cache() {
+  const std::string path = disk_cache_path(), tmp = path + ".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+  const uint32_t magic = 0x47584742, version = 1, count = static_cast<uint32_t>(g_st.diskBinaries.size());
+  write_value(out, magic); write_value(out, version); write_value(out, g_st.driverHash); write_value(out, count);
+  for (const auto& [key, bin] : g_st.diskBinaries) {
+    const uint32_t size = static_cast<uint32_t>(bin.data.size());
+    write_value(out, key); write_value(out, bin.format); write_value(out, size);
+    out.write(reinterpret_cast<const char*>(bin.data.data()), size);
+  }
+  out.close();
+  if (!out || std::rename(tmp.c_str(), path.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    Log.warn("Could not write GLES program cache: {}", path);
+  }
+}
 
 void invalidate_texture_bindings() { g_st.boundTex.fill(~GLuint(0)); g_st.activeTexUnit = -1; }
 void reset_gl_state_cache() {
@@ -1001,15 +1083,37 @@ CachedProgram& get_or_compile_program(uint64_t key, const ::gx::vtx::VertexForma
                                       const ::gx::vtx::XFState& xf, const ::gx::TevState& tev) {
   CachedProgram entry{};
   try {
-    const auto sources = ::gx::integration::build(vtxFmt, xf, tev);
-    const GLuint vs = compile_shader(kGL_VERTEX_SHADER, sources.vertex);
-    const GLuint fs = compile_shader(kGL_FRAGMENT_SHADER, sources.fragment);
-    if (vs && fs) {
-      auto& g = g_st.gl;
-      const GLuint prog = g.CreateProgram();
-      g.AttachShader(prog, vs);
-      g.AttachShader(prog, fs);
-      g.LinkProgram(prog);
+    auto& g = g_st.gl;
+    GLuint prog = 0;
+    if (g.ProgramBinary) {
+      auto it = g_st.diskBinaries.find(key);
+      if (it != g_st.diskBinaries.end()) {
+        prog = g.CreateProgram();
+        g.ProgramBinary(prog, it->second.format, it->second.data.data(), static_cast<GLsizei>(it->second.data.size()));
+        GLint ok = 0;
+        g.GetProgramiv(prog, kGL_LINK_STATUS, &ok);
+        if (!ok) {
+          g.DeleteProgram(prog); prog = 0;
+          g_st.diskBinaries.erase(it);
+          g_st.diskCacheDirty = true;
+        }
+      }
+    }
+    GLuint vs = 0, fs = 0;
+    if (!prog) {
+      const auto sources = ::gx::integration::build(vtxFmt, xf, tev);
+      vs = compile_shader(kGL_VERTEX_SHADER, sources.vertex);
+      fs = compile_shader(kGL_FRAGMENT_SHADER, sources.fragment);
+      if (vs && fs) {
+        prog = g.CreateProgram();
+        if (g.ProgramParameteri && g.GetProgramBinary && g.ProgramBinary)
+          g.ProgramParameteri(prog, kGL_PROGRAM_BINARY_RETRIEVABLE_HINT, kGL_TRUE);
+        g.AttachShader(prog, vs);
+        g.AttachShader(prog, fs);
+        g.LinkProgram(prog);
+      }
+    }
+    if (prog) {
       GLint ok = 0;
       g.GetProgramiv(prog, kGL_LINK_STATUS, &ok);
       if (!ok) {
@@ -1023,6 +1127,21 @@ CachedProgram& get_or_compile_program(uint64_t key, const ::gx::vtx::VertexForma
         entry.failed = true;
       } else {
         entry.program = prog;
+        if (vs && fs && g.GetProgramBinary && g.ProgramBinary && g.ProgramParameteri) {
+          GLint len = 0;
+          g.GetProgramiv(prog, kGL_PROGRAM_BINARY_LENGTH, &len);
+          if (len > 0 && len <= 64 * 1024 * 1024) {
+            DiskBinary bin;
+            bin.data.resize(static_cast<size_t>(len));
+            GLsizei written = 0;
+            g.GetProgramBinary(prog, len, &written, &bin.format, bin.data.data());
+            if (written > 0 && written <= len) {
+              bin.data.resize(static_cast<size_t>(written));
+              g_st.diskBinaries[key] = std::move(bin);
+              g_st.diskCacheDirty = true;
+            }
+          }
+        }
         g_st.accProgMiss++;
         g_st.frameProgMiss++;
         entry.u_mvp = g.GetUniformLocation(prog, "u_modelViewProjection");
@@ -1148,6 +1267,16 @@ bool initialize(SDL_Window* window) noexcept {
   }
 
   auto& g = g_st.gl;
+  g.GetProgramBinary = reinterpret_cast<decltype(g.GetProgramBinary)>(SDL_GL_GetProcAddress("glGetProgramBinary"));
+  g.ProgramBinary = reinterpret_cast<decltype(g.ProgramBinary)>(SDL_GL_GetProcAddress("glProgramBinary"));
+  g.ProgramParameteri = reinterpret_cast<decltype(g.ProgramParameteri)>(SDL_GL_GetProcAddress("glProgramParameteri"));
+  load_disk_cache();
+  g_st.directFb = SDL_GetHintBoolean("AURORA_DIRECT_GX_DIRECT_FB", false);
+  if (const char* hint = SDL_GetHint("AURORA_DIRECT_GX_SCALE")) {
+    char* end = nullptr;
+    const float scale = std::strtof(hint, &end);
+    if (end != hint && *end == '\0' && std::isfinite(scale)) g_st.scale = std::clamp(scale, 0.25f, 2.0f);
+  }
   const char* exts = reinterpret_cast<const char*>(g.GetString(0x1F03 /* GL_EXTENSIONS */));
   g.BufferStorageEXT = reinterpret_cast<decltype(g.BufferStorageEXT)>(SDL_GL_GetProcAddress("glBufferStorageEXT"));
   const bool hasBufStorage = exts && std::strstr(exts, "GL_EXT_buffer_storage") != nullptr;
@@ -1163,7 +1292,10 @@ bool initialize(SDL_Window* window) noexcept {
   g_st.winWidth = static_cast<uint32_t>(std::max(w, 1));
   g_st.winHeight = static_cast<uint32_t>(std::max(h, 1));
 
-  if (!ensure_fbo(g_st.efb, g_st.winWidth, g_st.winHeight, true)) {
+  if (g_st.directFb) {
+    g_st.efb.width = g_st.winWidth;
+    g_st.efb.height = g_st.winHeight;
+  } else if (!ensure_fbo(g_st.efb, scaled_size(g_st.winWidth), scaled_size(g_st.winHeight), true)) {
     return false;
   }
 
@@ -1219,6 +1351,7 @@ bool initialize(SDL_Window* window) noexcept {
 void shutdown() noexcept {
   if (!g_st.initialized) return;
   auto& g = g_st.gl;
+  if (g_st.diskCacheDirty) save_disk_cache();
   for (auto& fence : g_st.ringFences) {
     if (fence && g.DeleteSync) g.DeleteSync(fence);
     fence = nullptr;
@@ -1261,7 +1394,12 @@ void resize(uint32_t width, uint32_t height) noexcept {
   if (!g_st.initialized || width == 0 || height == 0) return;
   g_st.winWidth = width;
   g_st.winHeight = height;
-  ensure_fbo(g_st.efb, width, height, true);
+  if (g_st.directFb) {
+    g_st.efb.width = width;
+    g_st.efb.height = height;
+  } else {
+    ensure_fbo(g_st.efb, scaled_size(width), scaled_size(height), true);
+  }
 }
 
 void begin_frame() noexcept {
@@ -1341,13 +1479,16 @@ void end_frame() noexcept {
   const auto tBlit0 = std::chrono::steady_clock::now();
   auto& g = g_st.gl;
   g.Disable(kGL_SCISSOR_TEST);
-  g.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_st.efb.fbo);
-  g.BindFramebuffer(kGL_DRAW_FRAMEBUFFER, 0);
-  if (g.InvalidateFramebuffer) g.InvalidateFramebuffer(kGL_READ_FRAMEBUFFER, 1, &kGL_DEPTH_ATTACHMENT);
-  g.BlitFramebuffer(0, 0, static_cast<GLint>(g_st.efb.width), static_cast<GLint>(g_st.efb.height),
-                    0, 0, static_cast<GLint>(g_st.winWidth), static_cast<GLint>(g_st.winHeight),
-                    kGL_COLOR_BUFFER_BIT, kGL_NEAREST);
-  if (g.InvalidateFramebuffer) g.InvalidateFramebuffer(kGL_READ_FRAMEBUFFER, 1, &kGL_COLOR_ATTACHMENT0);
+  if (g_st.efb.fbo) {
+    g.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_st.efb.fbo);
+    g.BindFramebuffer(kGL_DRAW_FRAMEBUFFER, 0);
+    if (g.InvalidateFramebuffer) g.InvalidateFramebuffer(kGL_READ_FRAMEBUFFER, 1, &kGL_DEPTH_ATTACHMENT);
+    g.BlitFramebuffer(0, 0, static_cast<GLint>(g_st.efb.width), static_cast<GLint>(g_st.efb.height),
+                      0, 0, static_cast<GLint>(g_st.winWidth), static_cast<GLint>(g_st.winHeight),
+                      kGL_COLOR_BUFFER_BIT, (g_st.efb.width != g_st.winWidth || g_st.efb.height != g_st.winHeight)
+                                               ? kGL_LINEAR : kGL_NEAREST);
+    if (g.InvalidateFramebuffer) g.InvalidateFramebuffer(kGL_READ_FRAMEBUFFER, 1, &kGL_COLOR_ATTACHMENT0);
+  }
   g.BindFramebuffer(kGL_FRAMEBUFFER, 0);
   const auto tSwap0 = std::chrono::steady_clock::now();
   SDL_GL_SwapWindow(g_st.window);
@@ -1648,9 +1789,9 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   if (!reserve(kGL_ARRAY_BUFFER, vBytes, g_st.vboOffset, g_st.vboCapacity, g_st.ringVboCapacity[slot], g_st.vbos[slot], g_st.ringVboPtr[slot]) ||
       !reserve(kGL_ELEMENT_ARRAY_BUFFER, iBytes, g_st.iboOffset, g_st.iboCapacity, g_st.ringIboCapacity[slot], g_st.ibos[slot], g_st.ringIboPtr[slot])) return;
   const size_t vOff = g_st.vboOffset, iOff = g_st.iboOffset;
-  if (!g_st.persistent) { g_st.scratchVtx.resize(vBytes); g_st.scratchIdx.resize(drawIndexCount); }
-  uint8_t* vertices = g_st.persistent ? g_st.ringVboPtr[slot] + vOff : g_st.scratchVtx.data();
-  uint16_t* outIdx = g_st.persistent ? reinterpret_cast<uint16_t*>(g_st.ringIboPtr[slot] + iOff) : g_st.scratchIdx.data();
+  g_st.scratchVtx.resize(vBytes); g_st.scratchIdx.resize(drawIndexCount);
+  uint8_t* vertices = g_st.scratchVtx.data();
+  uint16_t* outIdx = g_st.scratchIdx.data();
   const uint8_t* ptr = vtxData;
   for (uint32_t v = 0; v < vtxCount; ++v) {
     uint8_t* dst = vertices + v * outStride;
@@ -2005,7 +2146,10 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   const auto tAfterShd = std::chrono::steady_clock::now();
   g_st.accShdMs += std::chrono::duration<double, std::milli>(tAfterShd - tAfterUnp).count();
   g_st.accVboBytes += vBytes + iBytes;
-  if (!g_st.persistent) {
+  if (g_st.persistent) {
+    std::memcpy(g_st.ringVboPtr[slot] + vOff, vertices, vBytes);
+    std::memcpy(g_st.ringIboPtr[slot] + iOff, outIdx, iBytes);
+  } else {
     if (void* vp = g.MapBufferRange(kGL_ARRAY_BUFFER, vOff, vBytes, kGL_MAP_WRITE_BIT | kGL_MAP_UNSYNCHRONIZED_BIT)) {
       std::memcpy(vp, vertices, vBytes); g.UnmapBuffer(kGL_ARRAY_BUFFER);
     } else g.BufferSubData(kGL_ARRAY_BUFFER, vOff, vBytes, vertices);
