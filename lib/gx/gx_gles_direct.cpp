@@ -1441,7 +1441,7 @@ GLuint resolve_texture(GXTexMapID id) {
       ? &gx.loadedTluts[obj.tlut] : nullptr;
   auto& slotCache = g_st.slotTextures[id];
   const auto& prev = slotCache.obj;
-  if (slotCache.glTex && prev.texDataVersion == obj.texDataVersion &&
+  if (slotCache.glTex && prev.texObjId == obj.texObjId && prev.texDataVersion == obj.texDataVersion &&
       prev.data == obj.data && prev.width() == obj.width() && prev.height() == obj.height() &&
       prev.format() == obj.format() && prev.mode0 == obj.mode0 && prev.tlut == obj.tlut &&
       slotCache.tlutData == (slotTlut ? slotTlut->data : nullptr) &&
@@ -1651,6 +1651,8 @@ static uint8_t compute_needed_uni_mask(const GXState& gx) noexcept {
   for (size_t i = 0; i < gx.colorChannelConfig.size(); ++i)
     if (gx.colorChannelConfig[i].lightingEnabled) mask |= 2;
   for (size_t i = 0; i < gx.numTexGens && i < gx.tcgs.size(); ++i) {
+    if (static_cast<uint32_t>(gx.tcgs[i].mtx) >= GX_PNMTX0 &&
+        static_cast<uint32_t>(gx.tcgs[i].mtx) <= GX_PNMTX9) mask |= 1;
     if (gx.tcgs[i].postMtx != GX_PTIDENTITY) mask |= 4;
     if (gx.tcgs[i].mtx != GX_IDENTITY) mask |= 16;
   }
@@ -1721,6 +1723,7 @@ static void emit_sync_state(FrameSlot& slot, GXVtxFmt fmt, uint8_t dirty, uint8_
   }
   slot.cmds.ensure(4096);
   cmd_write(slot, CmdOp::SyncState); cmd_write(slot, dirty); cmd_write(slot, fmt);
+  cmd_write(slot, gx.renderViewport); cmd_write(slot, gx.renderScissor);
   if (dirty & DirtyPipeline) {
     cmd_write(slot, gx.numChans);
     cmd_write(slot, gx.numIndStages);
@@ -1775,17 +1778,14 @@ static void emit_sync_state(FrameSlot& slot, GXVtxFmt fmt, uint8_t dirty, uint8_
     if (uniMask & 32) cmd_write(slot, gx.texCoordScales);
     g_st.prodPendingUniMask &= ~sendUniMask;
     cmd_write(slot, gx.logicalViewport);
-    cmd_write(slot, gx.renderViewport);
     cmd_write(slot, gx.logicalScissor);
-    cmd_write(slot, gx.renderScissor);
     cmd_write(slot, gx.clearColor);
     cmd_write(slot, gx.clearDepth);
   } else if (dirty & DirtyImmediates) {
     cmd_write(slot, gx.currentPnMtx);
+    if (gx.currentPnMtx < MaxPnMtx) cmd_write(slot, gx.pnMtx[gx.currentPnMtx]);
     cmd_write(slot, gx.logicalViewport);
-    cmd_write(slot, gx.renderViewport);
     cmd_write(slot, gx.logicalScissor);
-    cmd_write(slot, gx.renderScissor);
     cmd_write(slot, gx.clearColor);
     cmd_write(slot, gx.clearDepth);
   }
@@ -1802,6 +1802,7 @@ static void read_worker_sync_state(const uint8_t*& p, const uint8_t* end) noexce
   const auto dirty = cmd_read<uint8_t>(p, end);
   const auto fmt = cmd_read<GXVtxFmt>(p, end);
 #define READ_GX(field) gx.field = cmd_read<decltype(gx.field)>(p, end)
+  READ_GX(renderViewport); READ_GX(renderScissor);
   if (dirty & DirtyPipeline) {
     READ_GX(numChans); READ_GX(numIndStages); READ_GX(numTevStages); READ_GX(numTexGens);
     READ_GX(cullMode); READ_GX(blendMode); READ_GX(blendFacSrc); READ_GX(blendFacDst);
@@ -1837,11 +1838,12 @@ static void read_worker_sync_state(const uint8_t*& p, const uint8_t* end) noexce
     if (uniMask & 4) { READ_GX(ptTexMtxs); }
     if (uniMask & 8) { READ_GX(indTexMtxs); }
     if (uniMask & 32) { READ_GX(texCoordScales); }
-    READ_GX(logicalViewport); READ_GX(renderViewport); READ_GX(logicalScissor);
-    READ_GX(renderScissor); READ_GX(clearColor); READ_GX(clearDepth);
+    READ_GX(logicalViewport); READ_GX(logicalScissor); READ_GX(clearColor); READ_GX(clearDepth);
   } else if (dirty & DirtyImmediates) {
-    READ_GX(currentPnMtx); READ_GX(logicalViewport); READ_GX(renderViewport);
-    READ_GX(logicalScissor); READ_GX(renderScissor); READ_GX(clearColor); READ_GX(clearDepth);
+    READ_GX(currentPnMtx);
+    if (gx.currentPnMtx < MaxPnMtx)
+      gx.pnMtx[gx.currentPnMtx] = cmd_read<std::remove_reference_t<decltype(gx.pnMtx[0])>>(p, end);
+    READ_GX(logicalViewport); READ_GX(logicalScissor); READ_GX(clearColor); READ_GX(clearDepth);
   }
 #undef READ_ELEMENTS
 #undef READ_GX
@@ -1996,7 +1998,6 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
                      d.vOff, d.iOff, d.outStride, d.attrs, d.outputCount, gx.dirty, slot.ringIdx);
         ++g_st.drawCount;
       }
-      gx.dirty = 0;
       drawMs += std::chrono::duration<double, std::milli>(Clock::now() - t).count();
       break;
     }
@@ -3396,7 +3397,8 @@ void copy_tex(const void* dest, bool clear) noexcept {
   if (g_st.threaded) {
     flush_batch();
     if (g_gxState.texCopyDstWidth > 0 && g_gxState.texCopyDstHeight > 0 &&
-        !is_depth_format(g_gxState.texCopyFmt)) g_st.prodCopyTargets.insert(dest);
+        !is_depth_format(g_gxState.texCopyFmt) && g_st.prodCopyTargets.insert(dest).second)
+      g_gxState.dirty |= DirtyTextures;
     if (g_st.prodFrameActive) {
       auto& slot = g_st.frameSlots[g_st.prodFrameIdx];
       cmd_write(slot, CmdOp::CopyTex);
