@@ -601,6 +601,7 @@ struct DirectState {
   uint32_t winWidth = 960;
   uint32_t winHeight = 544;
   float scale = 0.667f;
+  float scaleX = 0.f; // 0: same as scale
   bool directFb = false;
   uint64_t driverHash = 0;
   bool diskCacheDirty = false;
@@ -747,8 +748,12 @@ inline GXState& exec_gx() noexcept { return g_st.threaded ? g_st.workerGxState :
   return true;
 }
 
-uint32_t scaled_size(uint32_t size) {
+uint32_t scaled_height(uint32_t size) {
   return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * g_st.scale)));
+}
+// Width may use its own scale, for non-square pixels that still fill the window.
+uint32_t scaled_width(uint32_t size) {
+  return static_cast<uint32_t>(std::max(1.0, std::round(double(size) * (g_st.scaleX > 0.f ? g_st.scaleX : g_st.scale))));
 }
 
 constexpr uint32_t kDiskCacheVersion = 5;
@@ -2006,7 +2011,7 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
       if (b.winW != g_st.winWidth || b.winH != g_st.winHeight) {
         g_st.winWidth = b.winW; g_st.winHeight = b.winH;
         if (g_st.directFb) { g_st.efb.width = b.winW; g_st.efb.height = b.winH; }
-        else ensure_fbo(g_st.efb, scaled_size(b.winW), scaled_size(b.winH), true);
+        else ensure_fbo(g_st.efb, scaled_width(b.winW), scaled_height(b.winH), true);
       }
       if (b.ringIdx >= g_st.vbos.size()) return;
       if (auto& fence = g_st.ringFences[b.ringIdx]; fence) {
@@ -2072,7 +2077,7 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
       const auto r = cmd_read<CmdResizePayload>(p, end);
       g_st.winWidth = r.w; g_st.winHeight = r.h;
       if (g_st.directFb) { g_st.efb.width = r.w; g_st.efb.height = r.h; }
-      else ensure_fbo(g_st.efb, scaled_size(r.w), scaled_size(r.h), true);
+      else ensure_fbo(g_st.efb, scaled_width(r.w), scaled_height(r.h), true);
       break;
     }
     case CmdOp::SyncState: read_worker_sync_state(p, end); break;
@@ -2566,6 +2571,11 @@ static bool init_gl_resources(SDL_Window* window) noexcept {
     const float scale = std::strtof(hint, &end);
     if (end != hint && *end == '\0' && std::isfinite(scale)) g_st.scale = std::clamp(scale, 0.25f, 2.0f);
   }
+  if (const char* hint = SDL_GetHint("AURORA_DIRECT_GX_SCALE_X")) {
+    char* end = nullptr;
+    const float scale = std::strtof(hint, &end);
+    if (end != hint && *end == '\0' && std::isfinite(scale)) g_st.scaleX = std::clamp(scale, 0.25f, 2.0f);
+  }
   const char* exts = reinterpret_cast<const char*>(g.GetString(0x1F03 /* GL_EXTENSIONS */));
   g.BufferStorageEXT = reinterpret_cast<decltype(g.BufferStorageEXT)>(SDL_GL_GetProcAddress("glBufferStorageEXT"));
   const bool hasBufStorage = exts && std::strstr(exts, "GL_EXT_buffer_storage") != nullptr;
@@ -2584,7 +2594,7 @@ static bool init_gl_resources(SDL_Window* window) noexcept {
   if (g_st.directFb) {
     g_st.efb.width = g_st.winWidth;
     g_st.efb.height = g_st.winHeight;
-  } else if (!ensure_fbo(g_st.efb, scaled_size(g_st.winWidth), scaled_size(g_st.winHeight), true)) {
+  } else if (!ensure_fbo(g_st.efb, scaled_width(g_st.winWidth), scaled_height(g_st.winHeight), true)) {
     destroy_fbo(g_st.efb);
     SDL_GL_MakeCurrent(nullptr, nullptr);
     return false;
@@ -3058,7 +3068,7 @@ static void reset_direct_state() noexcept {
   RESET(prodTextures); RESET(prodTexIds); RESET(prodTexFrame); RESET(prodSlotTex); RESET(prodCopyTargets); RESET(workerTextures); RESET(workerTexBindings);
   RESET(prodInOffscreen); RESET(prodOffscreenW); RESET(prodOffscreenH); RESET(prodWinW); RESET(prodWinH);
   RESET(prodHasSavedVp); RESET(prodSavedVp); RESET(prodSavedSc); RESET(logFps); RESET(maxTextureSize);
-  RESET(winWidth); RESET(winHeight); RESET(scale); RESET(directFb); RESET(driverHash);
+  RESET(winWidth); RESET(winHeight); RESET(scale); RESET(scaleX); RESET(directFb); RESET(driverHash);
   RESET(diskCacheDirty); RESET(diskBinaries); RESET(efb); RESET(bloomQ1); RESET(bloomQ2);
   RESET(bloomE); RESET(bloomMono); RESET(bloomPrograms); RESET(bloomVao); RESET(offscreenPool); RESET(activeOffscreen);
   RESET(inOffscreen); RESET(hasSavedOffscreenVp); RESET(savedOffscreenVp); RESET(savedOffscreenSc);
@@ -3122,7 +3132,7 @@ void resize(uint32_t width, uint32_t height) noexcept {
     g_st.efb.width = width;
     g_st.efb.height = height;
   } else {
-    ensure_fbo(g_st.efb, scaled_size(width), scaled_size(height), true);
+    ensure_fbo(g_st.efb, scaled_width(width), scaled_height(height), true);
   }
 }
 
@@ -3677,9 +3687,9 @@ bool is_offscreen() noexcept {
 void get_render_target_size(uint32_t& width, uint32_t& height) noexcept {
   if (g_st.threaded) {
     width = g_st.prodInOffscreen ? g_st.prodOffscreenW
-        : (g_st.directFb ? g_st.prodWinW : scaled_size(g_st.prodWinW));
+        : (g_st.directFb ? g_st.prodWinW : scaled_width(g_st.prodWinW));
     height = g_st.prodInOffscreen ? g_st.prodOffscreenH
-        : (g_st.directFb ? g_st.prodWinH : scaled_size(g_st.prodWinH));
+        : (g_st.directFb ? g_st.prodWinH : scaled_height(g_st.prodWinH));
     return;
   }
   const auto& tgt = active_target();
