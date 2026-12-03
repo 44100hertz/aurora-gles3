@@ -9,6 +9,20 @@ struct SDL_Window;
 
 namespace aurora::gx::gles_direct {
 
+struct BloomParams {
+  bool enabled = false;
+  uint8_t mode = 0;       // 0 = ONE, 1 = INVDSTCLR
+  uint8_t point = 128;    // threshold [0..255]
+  uint8_t blureSize = 64;
+  uint8_t blureRatio = 128;
+  uint8_t monoColor[4] = {0, 0, 0, 0};
+  uint8_t blendColor[4] = {255, 255, 255, 255};
+  float bloomMultiplier = 1.0f;
+  float aspectInvScale = 1.0f; // mDoGph_gInf_c::getInvScale()
+};
+bool shader_bloom_enabled() noexcept;
+void draw_bloom(const BloomParams& params) noexcept;
+
 bool enabled() noexcept;
 bool initialize(SDL_Window* window) noexcept;
 void shutdown() noexcept;

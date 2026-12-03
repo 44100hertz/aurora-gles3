@@ -603,6 +603,34 @@ void aurora_request_screenshot_ppm(const char* path) {
   (void)path;
 #endif
 }
+bool aurora_gles_direct_shader_bloom_enabled(void) {
+#ifdef AURORA_ENABLE_GX
+  return aurora::gx::gles_direct::shader_bloom_enabled();
+#else
+  return false;
+#endif
+}
+void aurora_gles_direct_draw_bloom(const AuroraDirectBloomParams* params) {
+#ifdef AURORA_ENABLE_GX
+  if (!params) return;
+  aurora::gx::fifo::drain();
+  aurora::gx::gles_direct::BloomParams bp;
+  bp.enabled = params->enabled;
+  bp.mode = params->mode;
+  bp.point = params->point;
+  bp.blureSize = params->blureSize;
+  bp.blureRatio = params->blureRatio;
+  for (int i = 0; i < 4; ++i) {
+    bp.monoColor[i] = params->monoColor[i];
+    bp.blendColor[i] = params->blendColor[i];
+  }
+  bp.bloomMultiplier = params->bloomMultiplier;
+  bp.aspectInvScale = params->aspectInvScale;
+  aurora::gx::gles_direct::draw_bloom(bp);
+#else
+  (void)params;
+#endif
+}
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {

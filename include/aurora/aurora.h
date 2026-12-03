@@ -133,6 +133,21 @@ bool aurora_begin_frame();
 void aurora_end_frame();
 void aurora_request_screenshot_ppm(const char* path);
 
+typedef struct AuroraDirectBloomParams {
+  bool enabled;
+  uint8_t mode;
+  uint8_t point;
+  uint8_t blureSize;
+  uint8_t blureRatio;
+  uint8_t monoColor[4];
+  uint8_t blendColor[4];
+  float bloomMultiplier;
+  float aspectInvScale;
+} AuroraDirectBloomParams;
+
+bool aurora_gles_direct_shader_bloom_enabled(void);
+void aurora_gles_direct_draw_bloom(const AuroraDirectBloomParams* params);
+
 void aurora_set_log_level(AuroraLogLevel level);
 void aurora_set_pause_on_focus_lost(bool value);
 void aurora_set_background_input(bool value);

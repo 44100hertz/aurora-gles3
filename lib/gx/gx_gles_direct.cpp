@@ -34,6 +34,8 @@ namespace aurora::gx::gles_direct {
 
 #ifndef DUSK_GX_GLES_TEXTURES
 
+bool shader_bloom_enabled() noexcept { return false; }
+void draw_bloom(const BloomParams&) noexcept {}
 bool enabled() noexcept { return false; }
 bool initialize(SDL_Window*) noexcept { return false; }
 void shutdown() noexcept {}
@@ -397,6 +399,9 @@ struct DirectState {
   absl::flat_hash_map<uint64_t, DiskBinary> diskBinaries;
 
   FboTarget efb{};
+  FboTarget bloomQ1{}, bloomQ2{}, bloomE{}, bloomMono{};
+  std::array<GLuint, 4> bloomPrograms{};
+  GLuint bloomVao = 0;
   absl::flat_hash_map<uint64_t, FboTarget> offscreenPool;
   FboTarget* activeOffscreen = nullptr;
   bool inOffscreen = false;
@@ -1150,7 +1155,7 @@ GLuint resolve_texture(GXTexMapID id) {
       ? &g_gxState.loadedTluts[obj.tlut] : nullptr;
   auto& slotCache = g_st.slotTextures[id];
   const auto& prev = slotCache.obj;
-  if (slotCache.glTex && prev.texDataVersion == obj.texDataVersion &&
+  if (slotCache.glTex && prev.texObjId == obj.texObjId && prev.texDataVersion == obj.texDataVersion &&
       prev.data == obj.data && prev.width() == obj.width() && prev.height() == obj.height() &&
       prev.format() == obj.format() && prev.mode0 == obj.mode0 && prev.tlut == obj.tlut &&
       slotCache.tlutData == (slotTlut ? slotTlut->data : nullptr) &&
@@ -1300,7 +1305,8 @@ GLuint resolve_texture(GXTexMapID id) {
   };
   CachedTex* existing = nullptr;
   if (auto it = g_st.textures.find(key); it != g_st.textures.end()) {
-    if (it->second.texDataVersion == obj.texDataVersion && it->second.tlutVersion == curTlutVer) {
+    if (it->second.texDataVersion == obj.texDataVersion && it->second.tlutVersion == curTlutVer &&
+        it->second.texObjId == obj.texObjId) {
       bind_texture(static_cast<int>(id), it->second.glTex);
       const bool wantsMips = obj.min_filter() >= GX_NEAR_MIP_NEAR && g_st.gl.GenerateMipmap != nullptr;
       if (wantsMips && !it->second.hasMips) {
@@ -1601,6 +1607,12 @@ bool enabled() noexcept {
   return on;
 }
 
+bool shader_bloom_enabled() noexcept {
+  return enabled() && g_st.initialized && !g_st.directFb && SDL_GetHintBoolean("AURORA_DIRECT_GX_SHADER_BLOOM", true);
+}
+
+static bool ensure_static_dl_buffers() noexcept;
+
 bool initialize(SDL_Window* window) noexcept {
   if (!window) return false;
   if (g_st.initialized) return true;
@@ -1690,6 +1702,8 @@ bool initialize(SDL_Window* window) noexcept {
     g_st.persistent = false;
   }
 
+  (void)ensure_static_dl_buffers();
+
   // 1x1 white fallback texture
   if (g.VertexAttribBinding) {
     for (GLuint loc = 0; loc < 16; ++loc) g.VertexAttribBinding(loc, 0);
@@ -1736,6 +1750,140 @@ void clear_dl_cache() {
 
 void flush_batch() noexcept;
 
+static bool ensure_bloom_programs() noexcept {
+  if (g_st.bloomPrograms[0]) return true;
+  auto& g = g_st.gl;
+  const char* vsSource = R"(#version 300 es
+out vec2 v_uv;
+void main() {
+  vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID & 2) * 2 - 1);
+  v_uv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+})";
+  const char* fragments[] = {
+    R"(#version 300 es
+precision highp float;
+in vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_param; out vec4 fragColor;
+void main() { vec3 c = texture(u_tex, v_uv).rgb;
+  float l = clamp((c.r + c.g) * 0.25 + c.b * 0.5 - u_param.x, 0.0, 1.0);
+  fragColor = vec4(c * l, 1.0); })",
+    R"(#version 300 es
+precision highp float;
+in vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_param; out vec4 fragColor;
+void main() {
+  vec3 c = texture(u_tex, v_uv).rgb;
+  for (int k = 0; k < 7; ++k) {
+    float a = float(k) * 6.28318530718 / 7.0;
+    c += texture(u_tex, v_uv + vec2(cos(a), sin(a)) * u_param.xy).rgb;
+  }
+  fragColor = vec4(clamp(c * u_param.z, 0.0, 1.0), 1.0);
+})",
+    R"(#version 300 es
+precision highp float;
+in vec2 v_uv; uniform sampler2D u_tex, u_texE; uniform vec4 u_param, u_color; out vec4 fragColor;
+void main() { vec3 q = texture(u_tex, v_uv).rgb; vec3 e = texture(u_texE, v_uv).rgb;
+  fragColor = vec4(mix(q, e, clamp(u_param.x, 0.0, 1.0)) * u_color.rgb, u_color.a); })",
+    R"(#version 300 es
+precision highp float;
+in vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_color; out vec4 fragColor;
+void main() { fragColor = vec4(texture(u_tex, v_uv).rrr * u_color.rgb, u_color.a); })"
+  };
+  GLuint vs = compile_shader(kGL_VERTEX_SHADER, vsSource);
+  if (!vs) return false;
+  bool ok = true;
+  for (size_t i = 0; i < g_st.bloomPrograms.size(); ++i) {
+    GLuint fs = compile_shader(kGL_FRAGMENT_SHADER, fragments[i]);
+    if (!fs) { ok = false; break; }
+    GLuint prog = g.CreateProgram();
+    g.AttachShader(prog, vs); g.AttachShader(prog, fs); g.LinkProgram(prog);
+    g.DeleteShader(fs);
+    GLint linked = 0; g.GetProgramiv(prog, kGL_LINK_STATUS, &linked);
+    if (!linked) {
+      std::array<char, 1024> log{};
+      g.GetProgramInfoLog(prog, static_cast<GLsizei>(log.size()), nullptr, log.data());
+      Log.error("GLES bloom program link failed: {}", log.data());
+      g.DeleteProgram(prog); ok = false; break;
+    }
+    g_st.bloomPrograms[i] = prog;
+  }
+  g.DeleteShader(vs);
+  if (!ok) {
+    for (auto& prog : g_st.bloomPrograms) { if (prog) g.DeleteProgram(prog); prog = 0; }
+    return false;
+  }
+  g.GenVertexArrays(1, &g_st.bloomVao);
+  return true;
+}
+
+void draw_bloom(const BloomParams& p) noexcept {
+  if (!g_st.initialized || !g_st.frameReady) return;
+  flush_batch();
+  auto& g = g_st.gl;
+  reset_gl_state_cache();
+  g.Disable(kGL_DEPTH_TEST); g.DepthMask(kGL_FALSE); g.Disable(kGL_CULL_FACE);
+  g.Disable(kGL_SCISSOR_TEST); g.ColorMask(kGL_TRUE, kGL_TRUE, kGL_TRUE, kGL_TRUE);
+  g.Disable(kGL_BLEND);
+  const auto w = g_st.efb.width, h = g_st.efb.height;
+  // The default framebuffer has no sampleable EFB texture.
+  if (g_st.efb.fbo && (p.enabled || p.monoColor[3]) && ensure_bloom_programs()) {
+    bool ready = true;
+    if (p.monoColor[3]) ready = ensure_fbo(g_st.bloomMono, w, h, false);
+    if (ready && p.enabled) {
+      ready = ensure_fbo(g_st.bloomQ1, std::max(1u, w / 4), std::max(1u, h / 4), false) &&
+              ensure_fbo(g_st.bloomQ2, std::max(1u, w / 4), std::max(1u, h / 4), false) &&
+              ensure_fbo(g_st.bloomE, std::max(1u, w / 8), std::max(1u, h / 8), false);
+    }
+    if (ready) {
+      g.BindVertexArray(g_st.bloomVao);
+      auto target = [&](const FboTarget& f) {
+        g.BindFramebuffer(kGL_FRAMEBUFFER, f.fbo);
+        g.Viewport(0, 0, static_cast<GLsizei>(f.width), static_cast<GLsizei>(f.height));
+      };
+      auto texture = [&](int unit, GLuint tex) {
+        g.ActiveTexture(kGL_TEXTURE0 + unit); g.BindTexture(kGL_TEXTURE_2D, tex);
+      };
+      auto program = [&](int i, GLuint tex, const float* param, const float* color) {
+        GLuint prog = g_st.bloomPrograms[i]; g.UseProgram(prog);
+        texture(0, tex); g.Uniform1i(g.GetUniformLocation(prog, "u_tex"), 0);
+        if (param) g.Uniform4fv(g.GetUniformLocation(prog, "u_param"), 1, param);
+        if (color) g.Uniform4fv(g.GetUniformLocation(prog, "u_color"), 1, color);
+      };
+      auto draw = [&]() { g.DrawArrays(kGL_TRIANGLES, 0, 3); };
+      if (p.monoColor[3]) {
+        g.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_st.efb.fbo);
+        g.BindFramebuffer(kGL_DRAW_FRAMEBUFFER, g_st.bloomMono.fbo);
+        g.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, kGL_COLOR_BUFFER_BIT, kGL_NEAREST);
+        target(g_st.efb);
+        float color[4]; for (int i = 0; i < 4; ++i) color[i] = p.monoColor[i] / 255.0f;
+        program(3, g_st.bloomMono.colorTex, nullptr, color);
+        g.Enable(kGL_BLEND); g.BlendEquation(kGL_FUNC_ADD);
+        g.BlendFunc(kGL_SRC_ALPHA, kGL_ONE_MINUS_SRC_ALPHA); draw(); g.Disable(kGL_BLEND);
+      }
+      if (p.enabled) {
+        float param[4] = {p.point / 255.0f, 0, 0, 0};
+        target(g_st.bloomQ1); program(0, g_st.efb.colorTex, param, nullptr); draw();
+        const float radius = p.blureSize * (448.0f / 480.0f) / 6400.0f;
+        param[0] = radius * p.aspectInvScale; param[1] = radius; param[2] = p.blureRatio / 255.0f;
+        target(g_st.bloomQ2); program(1, g_st.bloomQ1.colorTex, param, nullptr); draw();
+        param[0] *= 2; param[1] *= 2;
+        target(g_st.bloomE); program(1, g_st.bloomQ2.colorTex, param, nullptr); draw();
+        target(g_st.efb);
+        float color[4]; for (int i = 0; i < 4; ++i) color[i] = p.blendColor[i] / 255.0f;
+        param[0] = (64.0f / 255.0f) * p.bloomMultiplier;
+        program(2, g_st.bloomQ2.colorTex, param, color);
+        texture(1, g_st.bloomE.colorTex);
+        g.Uniform1i(g.GetUniformLocation(g_st.bloomPrograms[2], "u_texE"), 1);
+        g.Enable(kGL_BLEND); g.BlendEquation(kGL_FUNC_ADD);
+        g.BlendFunc(p.mode == 1 ? kGL_ONE_MINUS_DST_COLOR : kGL_ONE, kGL_SRC_ALPHA); draw();
+      }
+    }
+  }
+  g.BindFramebuffer(kGL_FRAMEBUFFER, g_st.efb.fbo);
+  g.BindVertexArray(g_st.vao);
+  g_st.boundProgram = 0;
+  reset_gl_state_cache(); invalidate_texture_bindings();
+}
+
 void shutdown() noexcept {
   flush_batch();
   if (g_st.palProg) g_st.gl.DeleteProgram(g_st.palProg);
@@ -1768,6 +1916,11 @@ void shutdown() noexcept {
   }
   g_st.offscreenPool.clear();
   g_st.activeOffscreen = nullptr;
+  for (auto& prog : g_st.bloomPrograms) { if (prog) g.DeleteProgram(prog); prog = 0; }
+  if (g_st.bloomVao) g.DeleteVertexArrays(1, &g_st.bloomVao);
+  g_st.bloomVao = 0;
+  destroy_fbo(g_st.bloomQ1); destroy_fbo(g_st.bloomQ2);
+  destroy_fbo(g_st.bloomE); destroy_fbo(g_st.bloomMono);
   destroy_fbo(g_st.efb);
   if (g_st.whiteTex) g.DeleteTextures(1, &g_st.whiteTex);
   if (g_st.persistent) {
@@ -3007,6 +3160,34 @@ void draw_prim(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, const uint8_t*
   draw_prim_core(prim, fmt, vtxCount, vtxData, vtxBytes, indices, indexCount, nullptr);
 }
 
+static bool ensure_static_dl_buffers() noexcept {
+  auto& g = g_st.gl;
+  if (!g_st.staticDlVbo) {
+    g.GenBuffers(1, &g_st.staticDlVbo);
+    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.staticDlVbo);
+    g.GenBuffers(1, &g_st.staticDlIbo);
+    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.staticDlIbo);
+    g_st.boundIbo = g_st.staticDlIbo;
+    if (g_st.persistent) {
+      constexpr GLbitfield flags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT | kGL_MAP_COHERENT_BIT;
+      g.BufferStorageEXT(kGL_ARRAY_BUFFER, DirectState::kStaticDlVboCap, nullptr, flags);
+      g_st.staticDlVboPtr = static_cast<uint8_t*>(g.MapBufferRange(kGL_ARRAY_BUFFER, 0, DirectState::kStaticDlVboCap, flags));
+      g.BufferStorageEXT(kGL_ELEMENT_ARRAY_BUFFER, DirectState::kStaticDlIboCap, nullptr, flags);
+      g_st.staticDlIboPtr = static_cast<uint8_t*>(g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, 0, DirectState::kStaticDlIboCap, flags));
+      if (!g_st.staticDlVboPtr || !g_st.staticDlIboPtr) {
+        clear_dl_cache();
+        g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[g_st.ringIdx]);
+        return false;
+      }
+    } else {
+      g.BufferData(kGL_ARRAY_BUFFER, DirectState::kStaticDlVboCap, nullptr, kGL_STATIC_DRAW);
+      g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, DirectState::kStaticDlIboCap, nullptr, kGL_STATIC_DRAW);
+    }
+    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[g_st.ringIdx]);
+  }
+  return true;
+}
+
 bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
   if (!g_st.initialized || !g_st.frameReady || !data || nbytes < 4) return false;
   const auto* bytes = static_cast<const uint8_t*>(data);
@@ -3023,14 +3204,20 @@ bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
   if (g_gxState.vtxDesc[GX_VA_POS] == GX_NONE) return false;
 
   const auto& vfmt = g_gxState.vtxFmts[fmt];
-  XXH64_state_t h;
-  XXH64_reset(&h, 0x444C4341u);
-  const auto addH = [&](const auto& v) { XXH64_update(&h, &v, sizeof(v)); };
+  uint8_t keyBuf[512];
+  size_t keyLen = 0;
+  bool keyOverflow = false;
+  const auto appendKey = [&](const void* src, size_t len) {
+    if (len > sizeof(keyBuf) - keyLen) { keyOverflow = true; return; }
+    std::memcpy(keyBuf + keyLen, src, len);
+    keyLen += len;
+  };
+  const auto addH = [&](const auto& v) { appendKey(&v, sizeof(v)); };
   const uintptr_t dataAddr = reinterpret_cast<uintptr_t>(data);
   addH(dataAddr); addH(nbytes); addH(fmt);
   const uint32_t headLen = std::min<uint32_t>(nbytes, 16u);
-  XXH64_update(&h, bytes, headLen);
-  if (nbytes > 16u) XXH64_update(&h, bytes + nbytes - 16u, 16u);
+  appendKey(bytes, headLen);
+  if (nbytes > 16u) appendKey(bytes + nbytes - 16u, 16u);
   for (int ai = GX_VA_PNMTXIDX; ai <= GX_VA_TEX7; ++ai) {
     const auto attr = static_cast<GXAttr>(ai);
     const auto desc = g_gxState.vtxDesc[attr];
@@ -3043,12 +3230,13 @@ bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
         const uintptr_t arrAddr = reinterpret_cast<uintptr_t>(arr.data);
         addH(arrAddr); addH(arr.stride); addH(arr.le);
         if (attr == GX_VA_POS && arr.data) {
-          XXH64_update(&h, arr.data, std::min<uint32_t>(arr.stride ? arr.stride : 12u, 12u));
+          appendKey(arr.data, std::min<uint32_t>(arr.stride ? arr.stride : 12u, 12u));
         }
       }
     }
   }
-  const uint64_t dlKey = XXH64_digest(&h);
+  if (keyOverflow) return false;
+  const uint64_t dlKey = XXH64(keyBuf, keyLen, 0x444C4341u);
   if (auto it = g_st.dlCache.find(dlKey); it != g_st.dlCache.end()) {
     draw_prim_core(GX_TRIANGLES, fmt, 0, nullptr, 0, nullptr, 0, &it->second);
     return true;
@@ -3274,28 +3462,7 @@ bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
       g_st.staticDlIboPos + iAligned > DirectState::kStaticDlIboCap) {
     clear_dl_cache();
   }
-  if (!g_st.staticDlVbo) {
-    g.GenBuffers(1, &g_st.staticDlVbo);
-    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.staticDlVbo);
-    g.GenBuffers(1, &g_st.staticDlIbo);
-    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.staticDlIbo);
-    g_st.boundIbo = g_st.staticDlIbo;
-    if (g_st.persistent) {
-      constexpr GLbitfield flags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT | kGL_MAP_COHERENT_BIT;
-      g.BufferStorageEXT(kGL_ARRAY_BUFFER, DirectState::kStaticDlVboCap, nullptr, flags);
-      g_st.staticDlVboPtr = static_cast<uint8_t*>(g.MapBufferRange(kGL_ARRAY_BUFFER, 0, DirectState::kStaticDlVboCap, flags));
-      g.BufferStorageEXT(kGL_ELEMENT_ARRAY_BUFFER, DirectState::kStaticDlIboCap, nullptr, flags);
-      g_st.staticDlIboPtr = static_cast<uint8_t*>(g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, 0, DirectState::kStaticDlIboCap, flags));
-      if (!g_st.staticDlVboPtr || !g_st.staticDlIboPtr) {
-        clear_dl_cache();
-        return false;
-      }
-    } else {
-      g.BufferData(kGL_ARRAY_BUFFER, DirectState::kStaticDlVboCap, nullptr, kGL_STATIC_DRAW);
-      g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, DirectState::kStaticDlIboCap, nullptr, kGL_STATIC_DRAW);
-    }
-    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[g_st.ringIdx]);
-  }
+  if (!ensure_static_dl_buffers()) return false;
   dl.vboOff = g_st.staticDlVboPos;
   dl.iboOff = g_st.staticDlIboPos;
   g_st.staticDlVboPos += vAligned;
