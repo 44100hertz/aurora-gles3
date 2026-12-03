@@ -361,6 +361,8 @@ struct FboTarget : SamplerCache {
   uint64_t copyVersion = 0;
   GLuint palTex = 0, palFbo = 0, palLutTex = 0;
   uint64_t palCopyVer = 0;
+  uint64_t palTlutHash = 0;
+  bool palTlutHashValid = false;
   const void* palTlutData = nullptr;
   uint32_t palTlutFmt = 0, palTlutVer = 0, palNumEntries = 0;
   GXTexFmt palTexFmt = GX_TF_RGBA8;
@@ -404,6 +406,7 @@ struct ResolvedTexBinding {
   uint8_t tlutFormat = 0;
   uint16_t tlutBytesLen = 0;
   uint32_t tlutOffset = 0;
+  uint64_t tlutHash = 0;
 };
 
 struct ProducerTexMeta {
@@ -1687,6 +1690,7 @@ static void emit_sync_state(FrameSlot& slot, GXVtxFmt fmt, uint8_t dirty, uint8_
           b.tlutOffset = static_cast<uint32_t>(slot.tlutBytes.size());
           const auto* bytes = static_cast<const uint8_t*>(tlut->data);
           slot.tlutBytes.insert(slot.tlutBytes.end(), bytes, bytes + b.tlutBytesLen);
+          b.tlutHash = XXH64(slot.tlutBytes.data() + b.tlutOffset, b.tlutBytesLen, 0);
         }
         continue;
       }
@@ -2145,19 +2149,16 @@ static GLuint resolve_texture_worker(GXTexMapID id, const ResolvedTexBinding& b,
       snapshot.numEntries = b.tlutBytesLen / 2;
       snapshot.format = static_cast<GXTlutFmt>(b.tlutFormat);
       const auto* tlut = &snapshot;
-      // Frame storage can be reused at the same address with different contents.
-      target.palTlutData = nullptr;
     if (tlut && tlut->data && tlut->numEntries > 0) {
       auto& g = g_st.gl;
-      if (!target.palTex || target.palCopyVer != target.copyVersion || target.palTlutData != tlut->data ||
-          target.palTlutFmt != static_cast<uint32_t>(tlut->format) || target.palTlutVer != tlut->tlutDataVersion ||
-          target.palNumEntries != tlut->numEntries || target.palTexFmt != obj.format()) {
+      const bool lutChanged = !target.palLutTex || !target.palTlutHashValid || target.palTlutData != nullptr ||
+          target.palTlutHash != b.tlutHash || target.palTlutFmt != static_cast<uint32_t>(tlut->format) ||
+          target.palNumEntries != tlut->numEntries;
+      if (!target.palTex || lutChanged || target.palCopyVer != target.copyVersion || target.palTexFmt != obj.format()) {
         if (tlut->numEntries > 256 || !ensure_palette_program()) return white();
         const auto savedTextures = g_st.boundTex;
-        const bool lutChanged = !target.palLutTex || target.palTlutData != tlut->data ||
-            target.palTlutFmt != static_cast<uint32_t>(tlut->format) ||
-            target.palTlutVer != tlut->tlutDataVersion || target.palNumEntries != tlut->numEntries;
         if (lutChanged) {
+          target.palTlutHashValid = false;
           std::vector<uint8_t> out(size_t(tlut->numEntries) * 4);
           const auto* palette = static_cast<const uint8_t*>(tlut->data);
           const auto expand = [](unsigned value, unsigned max) { return static_cast<uint8_t>((value * 255) / max); };
@@ -2238,6 +2239,9 @@ static GLuint resolve_texture_worker(GXTexMapID id, const ResolvedTexBinding& b,
       apply_sampler(sampler, obj);
       target.palWrapS = sampler.wrapS; target.palWrapT = sampler.wrapT;
       target.palMinF = sampler.minFilter; target.palMagF = sampler.magFilter;
+      target.palTlutData = nullptr; // Marks the content-hashed worker cache.
+      target.palTlutHash = b.tlutHash;
+      target.palTlutHashValid = true;
       return target.palTex;
     }
     }
