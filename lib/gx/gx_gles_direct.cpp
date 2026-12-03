@@ -409,13 +409,18 @@ struct ResolvedTexBinding {
   uint64_t tlutHash = 0;
 };
 
+struct ValidatedTexId {
+  uint32_t id = 0, texDataVersion = 0, tlutVersion = 0;
+  bool valid = false;
+};
+
 struct ProducerTexMeta {
   uint32_t handle = 0;
-  uint32_t texObjId = 0;
-  uint32_t texDataVersion = 0;
-  uint32_t tlutVersion = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
+  std::array<ValidatedTexId, 8> ids{};
+  uint64_t contentHash = 0;
+  uint32_t lastUsedFrame = 0;
+  uint8_t nextId = 0;
+  bool orphan = false;
 };
 
 struct TexUpload {
@@ -547,6 +552,7 @@ struct ProdSlotTexCache {
   uint32_t tlutVersion = 0;
   uint32_t handle = 0;
   bool valid = false;
+  uint32_t lastUsedFrame = 0;
 };
 
 struct DirectState {
@@ -568,7 +574,6 @@ struct DirectState {
   double accProdWaitMs = 0.0, accProdUnpMs = 0.0, accWrkrMs = 0.0;
   uint32_t prodRingIdx = 0;
   bool prodFrameActive = false;
-  std::vector<uint32_t> pendingEvictTex;
   std::vector<const void*> pendingEvictCopy;
   bool pendingInvalidateTex = false;
   bool pendingClearDlCache = false;
@@ -579,6 +584,8 @@ struct DirectState {
   int prodFrameIdx = 0;
   uint32_t nextTexHandle = 1;
   absl::flat_hash_map<TexCacheKey, ProducerTexMeta> prodTextures;
+  absl::flat_hash_map<uint32_t, std::vector<TexCacheKey>> prodTexIds;
+  uint32_t prodTexFrame = 0;
   std::array<ProdSlotTexCache, MaxTextures> prodSlotTex{};
   absl::flat_hash_set<const void*> prodCopyTargets;
   absl::flat_hash_map<uint32_t, CachedTex> workerTextures;
@@ -1380,14 +1387,11 @@ void main() {
   return g_st.palProg != 0;
 }
 
-bool decode_gx_texture(const GXTexObj_& obj, const GXTlutObj_* tlutObj, ::gx::tex_decode::Image& img) noexcept {
+static bool texture_decode_format(uint32_t format, ::gx::tex_decode::Format& fmt) noexcept {
   namespace td = ::gx::tex_decode;
-  td::Format fmt;
-  bool okFmt = true;
-  bool copyIntensityToAlpha = false;
-  switch (obj.format()) {
-  case GX_TF_I4: fmt = td::Format::I4; copyIntensityToAlpha = true; break;
-  case GX_TF_I8: fmt = td::Format::I8; copyIntensityToAlpha = true; break;
+  switch (format) {
+  case GX_TF_I4: fmt = td::Format::I4; break;
+  case GX_TF_I8: fmt = td::Format::I8; break;
   case GX_TF_IA4: fmt = td::Format::IA4; break;
   case GX_TF_IA8: fmt = td::Format::IA8; break;
   case GX_TF_RGB565: fmt = td::Format::RGB565; break;
@@ -1397,9 +1401,16 @@ bool decode_gx_texture(const GXTexObj_& obj, const GXTlutObj_* tlutObj, ::gx::te
   case GX_TF_C4: fmt = td::Format::CI4; break;
   case GX_TF_C8: fmt = td::Format::CI8; break;
   case GX_TF_C14X2: fmt = td::Format::CI14X2; break;
-  default: okFmt = false; break;
+  default: return false;
   }
-  if (!okFmt) return false;
+  return true;
+}
+
+bool decode_gx_texture(const GXTexObj_& obj, const GXTlutObj_* tlutObj, ::gx::tex_decode::Image& img) noexcept {
+  namespace td = ::gx::tex_decode;
+  td::Format fmt;
+  if (!texture_decode_format(obj.format(), fmt)) return false;
+  const bool copyIntensityToAlpha = obj.format() == GX_TF_I4 || obj.format() == GX_TF_I8;
 
   td::Tlut tlutData;
   const td::Tlut* tlutPtr = nullptr;
@@ -1660,6 +1671,59 @@ static uint8_t compute_needed_uni_mask(const GXState& gx) noexcept {
   return mask;
 }
 
+static void remove_tex_index(uint32_t id, const TexCacheKey& key) noexcept {
+  auto it = g_st.prodTexIds.find(id);
+  if (it == g_st.prodTexIds.end()) return;
+  auto& keys = it->second;
+  keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+  if (keys.empty()) g_st.prodTexIds.erase(it);
+}
+
+static void clear_tex_ids(const TexCacheKey& key, ProducerTexMeta& meta) noexcept {
+  for (auto& id : meta.ids) {
+    if (id.valid) remove_tex_index(id.id, key);
+    id.valid = false;
+  }
+  meta.nextId = 0;
+}
+
+static void add_tex_id(const TexCacheKey& key, ProducerTexMeta& meta, uint32_t id,
+                       uint32_t version, uint32_t tlutVersion) noexcept {
+  // Keep at most one tuple per object in an entry, so the reverse index is unique.
+  for (auto& old : meta.ids) {
+    if (old.valid && old.id == id) {
+      remove_tex_index(old.id, key);
+      old.valid = false;
+    }
+  }
+  auto& dst = meta.ids[meta.nextId];
+  if (dst.valid) remove_tex_index(dst.id, key);
+  dst = {id, version, tlutVersion, true};
+  meta.nextId = (meta.nextId + 1) % meta.ids.size();
+  g_st.prodTexIds[id].push_back(key);
+  meta.orphan = false;
+  // A replaced tuple must not survive in the slot shortcut.
+  for (auto& entry : g_st.prodSlotTex)
+    if (entry.valid && entry.key == key) entry.valid = false;
+}
+
+static bool texture_content_hash(const GXTexObj_& obj, const GXTlutObj_* tlut, uint64_t& hash) noexcept {
+  namespace td = ::gx::tex_decode;
+  td::Format fmt;
+  if (!obj.data || !obj.width() || !obj.height() || !texture_decode_format(obj.format(), fmt)) return false;
+  const bool pal = is_palette_format(obj.format());
+  if (pal && (!tlut || !tlut->data || !tlut->numEntries)) return false;
+  XXH3_state_t state;
+  XXH3_64bits_reset(&state);
+  XXH3_64bits_update(&state, obj.data, td::EncodedSize(fmt, obj.width(), obj.height()));
+  if (pal) {
+    XXH3_64bits_update(&state, tlut->data, size_t(tlut->numEntries) * 2);
+    XXH3_64bits_update(&state, &tlut->numEntries, sizeof(tlut->numEntries));
+  }
+  hash = XXH3_64bits_digest(&state);
+  return true;
+}
+
 static void emit_sync_state(FrameSlot& slot, GXVtxFmt fmt, uint8_t dirty, uint8_t sendUniMask) noexcept {
   const auto& gx = g_gxState;
   uint8_t usedTexMask = 0;
@@ -1697,28 +1761,51 @@ static void emit_sync_state(FrameSlot& slot, GXVtxFmt fmt, uint8_t dirty, uint8_
       auto& cached = g_st.prodSlotTex[i];
       if (cached.valid && cached.key == key && cached.texDataVersion == obj.texDataVersion &&
           cached.tlutVersion == tlutVersion && cached.texObjId == obj.texObjId) {
+        if (cached.lastUsedFrame != g_st.prodTexFrame) {
+          auto hit = g_st.prodTextures.find(key);
+          if (hit != g_st.prodTextures.end()) hit->second.lastUsedFrame = g_st.prodTexFrame;
+          cached.lastUsedFrame = g_st.prodTexFrame;
+        }
         b.kind = 1; b.handle = cached.handle; b.obj = obj;
         continue;
       }
       auto hit = g_st.prodTextures.find(key);
-      if (hit != g_st.prodTextures.end() && hit->second.texDataVersion == obj.texDataVersion &&
-          hit->second.tlutVersion == tlutVersion && hit->second.texObjId == obj.texObjId) {
-        b.kind = 1; b.handle = hit->second.handle; b.obj = obj;
-        cached = {key, obj.texObjId, obj.texDataVersion, tlutVersion, b.handle, true};
-        continue;
+      bool validated = false;
+      if (hit != g_st.prodTextures.end()) {
+        for (const auto& id : hit->second.ids)
+          if (id.valid && id.id == obj.texObjId && id.texDataVersion == obj.texDataVersion &&
+              id.tlutVersion == tlutVersion) { validated = true; break; }
       }
-      const uint32_t handle = hit != g_st.prodTextures.end() ? hit->second.handle : g_st.nextTexHandle++;
-      ::gx::tex_decode::Image img;
-      if (!decode_gx_texture(obj, tlut, img)) continue;
-      const uint32_t width = img.width, height = img.height;
-      const uint32_t idx = static_cast<uint32_t>(slot.texUploads.size());
-      slot.texUploads.push_back({handle, obj.texObjId, width, height, obj.min_filter() >= GX_NEAR_MIP_NEAR, std::move(img.rgba)});
-      cmd_write(slot, CmdOp::UploadTex); cmd_write(slot, idx);
-      g_st.prodTextures.insert_or_assign(key, ProducerTexMeta{handle, obj.texObjId, obj.texDataVersion, tlutVersion, width, height});
-      for (auto& entry : g_st.prodSlotTex)
-        if (entry.valid && entry.key == key) entry.valid = false;
-      cached = {key, obj.texObjId, obj.texDataVersion, tlutVersion, handle, true};
-      b.kind = 1; b.handle = handle; b.obj = obj;
+      uint64_t hash = 0;
+      if (!validated) {
+        if (!texture_content_hash(obj, tlut, hash)) continue;
+        if (hit != g_st.prodTextures.end() && hit->second.contentHash == hash) {
+          add_tex_id(key, hit->second, obj.texObjId, obj.texDataVersion, tlutVersion);
+          validated = true;
+        }
+      }
+      if (!validated) {
+        ::gx::tex_decode::Image img;
+        if (!decode_gx_texture(obj, tlut, img)) continue;
+        if (hit == g_st.prodTextures.end()) {
+          ProducerTexMeta meta{};
+          meta.handle = g_st.nextTexHandle++;
+          hit = g_st.prodTextures.emplace(key, std::move(meta)).first;
+        } else {
+          clear_tex_ids(key, hit->second);
+        }
+        auto& meta = hit->second;
+        meta.contentHash = hash;
+        add_tex_id(key, meta, obj.texObjId, obj.texDataVersion, tlutVersion);
+        const uint32_t idx = static_cast<uint32_t>(slot.texUploads.size());
+        slot.texUploads.push_back({meta.handle, obj.texObjId, img.width, img.height,
+                                   obj.min_filter() >= GX_NEAR_MIP_NEAR, std::move(img.rgba)});
+        cmd_write(slot, CmdOp::UploadTex); cmd_write(slot, idx);
+      }
+      hit->second.lastUsedFrame = g_st.prodTexFrame;
+      hit->second.orphan = false;
+      cached = {key, obj.texObjId, obj.texDataVersion, tlutVersion, hit->second.handle, true, g_st.prodTexFrame};
+      b.kind = 1; b.handle = hit->second.handle; b.obj = obj;
     }
   }
   slot.cmds.ensure(4096);
@@ -2020,12 +2107,10 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
     }
     case CmdOp::EndOffscreen: end_offscreen_gl(); break;
     case CmdOp::EvictTex: {
-      const auto id = cmd_read<uint32_t>(p, end);
-      for (auto it = g_st.workerTextures.begin(); it != g_st.workerTextures.end();) {
-        if (it->second.texObjId == id) {
-          if (it->second.glTex) g.DeleteTextures(1, &it->second.glTex);
-          g_st.workerTextures.erase(it++);
-        } else ++it;
+      const auto handle = cmd_read<uint32_t>(p, end);
+      if (auto it = g_st.workerTextures.find(handle); it != g_st.workerTextures.end()) {
+        if (it->second.glTex) g.DeleteTextures(1, &it->second.glTex);
+        g_st.workerTextures.erase(it);
       }
       g_st.slotTextures = {}; g_st.lastProg = nullptr; invalidate_texture_bindings();
       break;
@@ -2967,10 +3052,10 @@ static void reset_direct_state() noexcept {
   for (int i = 0; i < 2; ++i) g_st.frameSlots[i] = std::move(defaults.frameSlots[i]);
   RESET(submitQueue); RESET(gpuSyncDone); RESET(workerRunning); RESET(workerInitDone); RESET(workerInitOk);
   RESET(accProdWaitMs); RESET(accProdUnpMs); RESET(accWrkrMs); RESET(prodRingIdx);
-  RESET(prodFrameActive); RESET(pendingEvictTex); RESET(pendingEvictCopy); RESET(pendingInvalidateTex);
+  RESET(prodFrameActive); RESET(pendingEvictCopy); RESET(pendingInvalidateTex);
   RESET(prodNeedsFullSync); RESET(prodPendingUniMask); RESET(prodPendingVtxFmtMask); RESET(pendingClearDlCache);
   RESET(prodScreenshotPath); RESET(prodFrameIdx); RESET(nextTexHandle);
-  RESET(prodTextures); RESET(prodSlotTex); RESET(prodCopyTargets); RESET(workerTextures); RESET(workerTexBindings);
+  RESET(prodTextures); RESET(prodTexIds); RESET(prodTexFrame); RESET(prodSlotTex); RESET(prodCopyTargets); RESET(workerTextures); RESET(workerTexBindings);
   RESET(prodInOffscreen); RESET(prodOffscreenW); RESET(prodOffscreenH); RESET(prodWinW); RESET(prodWinH);
   RESET(prodHasSavedVp); RESET(prodSavedVp); RESET(prodSavedSc); RESET(logFps); RESET(maxTextureSize);
   RESET(winWidth); RESET(winHeight); RESET(scale); RESET(directFb); RESET(driverHash);
@@ -3045,6 +3130,7 @@ void begin_frame() noexcept {
   auto& gx = exec_gx();
   if (!g_st.initialized) return;
   if (g_st.threaded) {
+    ++g_st.prodTexFrame;
     const auto t0 = std::chrono::steady_clock::now();
     const double prodGameMs = g_st.hasLastEndFrame
         ? std::chrono::duration<double, std::milli>(t0 - g_st.lastEndFrame).count() : 0.0;
@@ -3104,16 +3190,23 @@ void begin_frame() noexcept {
         {g_gxState.clearColor.x(), g_gxState.clearColor.y(), g_gxState.clearColor.z(), g_gxState.clearColor.w()},
         g_st.prodRingIdx, static_cast<uint8_t>(slot.usedStaging ? 1 : 0)});
     if (g_st.pendingInvalidateTex) cmd_write(slot, CmdOp::InvalidateTextures);
-    for (const auto id : g_st.pendingEvictTex) {
-      cmd_write(slot, CmdOp::EvictTex);
-      cmd_write(slot, id);
+    if (g_st.prodTexFrame % 60 == 0) {
+      for (auto it = g_st.prodTextures.begin(); it != g_st.prodTextures.end();) {
+        auto& meta = it->second;
+        if (uint32_t(g_st.prodTexFrame - meta.lastUsedFrame) > (meta.orphan ? 300u : 3600u)) {
+          cmd_write(slot, CmdOp::EvictTex); cmd_write(slot, meta.handle);
+          for (auto& entry : g_st.prodSlotTex)
+            if (entry.valid && entry.handle == meta.handle) entry.valid = false;
+          clear_tex_ids(it->first, meta);
+          g_st.prodTextures.erase(it++);
+        } else ++it;
+      }
     }
     for (const auto dest : g_st.pendingEvictCopy) {
       cmd_write(slot, CmdOp::EvictCopyTex);
       cmd_write(slot, dest);
     }
     g_st.pendingInvalidateTex = false;
-    g_st.pendingEvictTex.clear();
     g_st.pendingEvictCopy.clear();
     return;
   }
@@ -3486,23 +3579,27 @@ void copy_tex(const void* dest, bool clear) noexcept {
 
 void evict_texture(uint32_t texObjId) noexcept {
   if (!g_st.initialized) return;
-  g_st.prodSlotTex = {};
   if (g_st.threaded) {
+    auto indexed = g_st.prodTexIds.find(texObjId);
+    if (indexed == g_st.prodTexIds.end()) return;
     flush_batch();
     g_gxState.dirty |= DirtyTextures;
-    for (auto it = g_st.prodTextures.begin(); it != g_st.prodTextures.end();) {
-      if (it->second.texObjId == texObjId) g_st.prodTextures.erase(it++);
-      else ++it;
+    for (const auto& key : indexed->second) {
+      auto it = g_st.prodTextures.find(key);
+      if (it == g_st.prodTextures.end()) continue;
+      bool any = false;
+      for (auto& id : it->second.ids) {
+        if (id.valid && id.id == texObjId) id.valid = false;
+        any |= id.valid;
+      }
+      it->second.orphan = !any;
     }
-    if (g_st.prodFrameActive) {
-      auto& slot = g_st.frameSlots[g_st.prodFrameIdx];
-      cmd_write(slot, CmdOp::EvictTex);
-      cmd_write(slot, texObjId);
-    } else {
-      g_st.pendingEvictTex.push_back(texObjId);
-    }
+    g_st.prodTexIds.erase(indexed);
+    for (auto& entry : g_st.prodSlotTex)
+      if (entry.valid && entry.texObjId == texObjId) entry.valid = false;
     return;
   }
+  g_st.prodSlotTex = {};
   flush_batch();
   g_st.slotTextures = {};
   g_st.lastProg = nullptr;
@@ -3555,6 +3652,7 @@ void invalidate_textures() noexcept {
     flush_batch();
     g_gxState.dirty |= DirtyTextures;
     g_st.prodTextures.clear();
+    g_st.prodTexIds.clear();
     if (g_st.prodFrameActive) cmd_write(g_st.frameSlots[g_st.prodFrameIdx], CmdOp::InvalidateTextures);
     else g_st.pendingInvalidateTex = true;
     return;
