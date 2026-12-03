@@ -436,7 +436,7 @@ struct CmdDrawPayload {
   GXPrimitive prim;
   GXVtxFmt fmt;
   uint32_t vtxCount, drawIndexCount;
-  uint8_t drawArrays, isStaticDl;
+  uint8_t drawArrays, isStaticDl, staging;
   size_t vOff, iOff, outStride;
   int outputCount;
   OutputAttr attrs[16];
@@ -557,7 +557,7 @@ struct DirectState {
   std::thread workerThread;
   std::mutex queueMtx;
   std::condition_variable queueCv;
-  std::deque<int> submitQueue; // Slot indices, -1 to shut down, or -2 to wait for the GPU.
+  std::deque<int> submitQueue; // Slot indices, -1 shutdown, -2 GPU idle, -3 grow rings.
   bool gpuSyncDone = false;
   bool workerRunning = false;
   bool workerInitDone = false;
@@ -618,6 +618,8 @@ struct DirectState {
   std::array<GLsync, 3> ringFences{};
   std::array<uint8_t*, 3> ringVboPtr{}, ringIboPtr{};
   bool persistent = false;
+  bool ringPersistent = false;
+  size_t growVboNeed = 0, growIboNeed = 0;
   bool frameReady = false;
   std::array<bool, 3> ringUnsafe{};
   std::array<size_t, 3> ringVboCapacity{};
@@ -716,28 +718,22 @@ inline GXState& exec_gx() noexcept { return g_st.threaded ? g_st.workerGxState :
                                                const void* iData, size_t iBytes,
                                                size_t& outVOff, size_t& outIOff) noexcept {
   const auto idx = slot.ringIdx;
-  outVOff = g_st.vboOffset;
-  outIOff = g_st.iboOffset;
-  if (!slot.usedStaging && g_st.persistent && g_st.ringVboPtr[idx] && g_st.ringIboPtr[idx] &&
-      g_st.vboOffset + vBytes <= g_st.ringVboCapacity[idx] &&
-      g_st.iboOffset + iBytes <= g_st.ringIboCapacity[idx]) {
+  const size_t va = (vBytes + 15u) & ~size_t(15u), ia = (iBytes + 15u) & ~size_t(15u);
+  if (!slot.usedStaging && (!g_st.ringPersistent || !g_st.ringVboPtr[idx] || !g_st.ringIboPtr[idx] ||
+      g_st.vboOffset > g_st.ringVboCapacity[idx] || va > g_st.ringVboCapacity[idx] - g_st.vboOffset ||
+      g_st.iboOffset > g_st.ringIboCapacity[idx] || ia > g_st.ringIboCapacity[idx] - g_st.iboOffset))
+    slot.usedStaging = true;
+  if (!slot.usedStaging) {
+    outVOff = g_st.vboOffset; outIOff = g_st.iboOffset;
     if (vBytes) std::memcpy(g_st.ringVboPtr[idx] + outVOff, vData, vBytes);
     if (iBytes) std::memcpy(g_st.ringIboPtr[idx] + outIOff, iData, iBytes);
+    g_st.vboOffset += va; g_st.iboOffset += ia;
   } else {
-    if (!slot.usedStaging) {
-      slot.stagingVbo.resize(outVOff);
-      slot.stagingIbo.resize(outIOff);
-      if (outVOff) std::memcpy(slot.stagingVbo.data(), g_st.ringVboPtr[idx], outVOff);
-      if (outIOff) std::memcpy(slot.stagingIbo.data(), g_st.ringIboPtr[idx], outIOff);
-      slot.usedStaging = true;
-    }
-    slot.stagingVbo.resize(outVOff + ((vBytes + 15u) & ~size_t(15u)));
-    slot.stagingIbo.resize(outIOff + ((iBytes + 15u) & ~size_t(15u)));
+    outVOff = slot.stagingVbo.size(); outIOff = slot.stagingIbo.size();
+    slot.stagingVbo.resize(outVOff + va); slot.stagingIbo.resize(outIOff + ia);
     if (vBytes) std::memcpy(slot.stagingVbo.data() + outVOff, vData, vBytes);
     if (iBytes) std::memcpy(slot.stagingIbo.data() + outIOff, iData, iBytes);
   }
-  g_st.vboOffset = outVOff + ((vBytes + 15u) & ~size_t(15u));
-  g_st.iboOffset = outIOff + ((iBytes + 15u) & ~size_t(15u));
   return true;
 }
 
@@ -1889,7 +1885,7 @@ static void upload_worker_texture(const TexUpload& u) noexcept {
 void clear_dl_cache();
 static bool ensure_static_dl_buffers() noexcept;
 static bool exec_prepare_draw_state(GXVtxFmt, uint8_t, const ResolvedTexBinding*, const std::vector<uint8_t>*) noexcept;
-static void exec_draw_gl(GXPrimitive, GXVtxFmt, uint32_t, uint32_t, bool, bool, size_t, size_t, size_t,
+static void exec_draw_gl(GXPrimitive, GXVtxFmt, uint32_t, uint32_t, bool, bool, bool, size_t, size_t, size_t,
                          const OutputAttr*, int, uint8_t, uint32_t) noexcept;
 static void begin_offscreen_gl(uint32_t width, uint32_t height) noexcept;
 static void end_offscreen_gl() noexcept;
@@ -1937,7 +1933,7 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
       g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[b.ringIdx]);
       g_st.boundIbo = g_st.ibos[b.ringIdx]; g_st.ringIdx = b.ringIdx;
       if (b.usedStaging) {
-        if (g_st.persistent) {
+        if (g_st.ringPersistent) {
           if (!g_st.stagingVbo) g.GenBuffers(1, &g_st.stagingVbo);
           if (!g_st.stagingIbo) g.GenBuffers(1, &g_st.stagingIbo);
           g.BindBuffer(kGL_ARRAY_BUFFER, g_st.stagingVbo);
@@ -1946,7 +1942,11 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
         }
         g.BufferData(kGL_ARRAY_BUFFER, static_cast<GLsizeiptr>(slot.stagingVbo.size()), slot.stagingVbo.data(), kGL_STREAM_DRAW);
         g.BufferData(kGL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(slot.stagingIbo.size()), slot.stagingIbo.data(), kGL_STREAM_DRAW);
-      } else if (g_st.persistent) {
+      }
+      if (g_st.persistent) {
+        g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[b.ringIdx]);
+        g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[b.ringIdx]);
+        g_st.boundIbo = g_st.ibos[b.ringIdx];
         if (g.FlushMappedBufferRange) {
           if (slot.vboUsed) g.FlushMappedBufferRange(kGL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(slot.vboUsed));
           if (slot.iboUsed) g.FlushMappedBufferRange(kGL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(slot.iboUsed));
@@ -1993,7 +1993,7 @@ static void execute_frame_slot(FrameSlot& slot) noexcept {
       const auto t = Clock::now();
       if (exec_prepare_draw_state(d.fmt, gx.dirty, g_st.workerTexBindings.data(), &slot.tlutBytes)) {
         exec_draw_gl(d.prim, d.fmt, d.vtxCount, d.drawIndexCount, d.drawArrays != 0, d.isStaticDl != 0,
-                     d.vOff, d.iOff, d.outStride, d.attrs, d.outputCount, gx.dirty, slot.ringIdx);
+                     d.staging != 0, d.vOff, d.iOff, d.outStride, d.attrs, d.outputCount, gx.dirty, slot.ringIdx);
         ++g_st.drawCount;
       }
       gx.dirty = 0;
@@ -2539,6 +2539,7 @@ static bool init_gl_resources(SDL_Window* window) noexcept {
     g_st.persistent = false;
   }
 
+  g_st.ringPersistent = g_st.persistent;
   (void)ensure_static_dl_buffers();
 
   // 1x1 white fallback texture
@@ -2559,6 +2560,58 @@ static bool init_gl_resources(SDL_Window* window) noexcept {
 
 static void destroy_gl_resources() noexcept;
 
+static void grow_threaded_rings() noexcept {
+  auto& g = g_st.gl;
+  constexpr size_t vMax = 64u * 1024u * 1024u, iMax = 16u * 1024u * 1024u;
+  auto capacity = [](size_t current, size_t need, size_t cap) {
+    while (current < need && current < cap) current = std::min(current * 2, cap);
+    return current;
+  };
+  const size_t vCap = capacity(g_st.ringVboCapacity[0], g_st.growVboNeed, vMax);
+  const size_t iCap = capacity(g_st.ringIboCapacity[0], g_st.growIboNeed, iMax);
+  if (vCap == g_st.ringVboCapacity[0] && iCap == g_st.ringIboCapacity[0]) return;
+  if (g.Finish) g.Finish();
+  g.BindVertexArray(g_st.vao);
+  for (size_t i = 0; i < g_st.vbos.size(); ++i) {
+    if (g_st.ringFences[i]) { g.DeleteSync(g_st.ringFences[i]); g_st.ringFences[i] = nullptr; }
+    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
+    if (g_st.ringVboPtr[i]) g.UnmapBuffer(kGL_ARRAY_BUFFER);
+    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
+    if (g_st.ringIboPtr[i]) g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+  }
+  g.DeleteBuffers(3, g_st.vbos.data()); g.DeleteBuffers(3, g_st.ibos.data());
+  g.GenBuffers(3, g_st.vbos.data()); g.GenBuffers(3, g_st.ibos.data());
+  const bool explicitFlush = g.FlushMappedBufferRange != nullptr;
+  const GLbitfield storageFlags = kGL_MAP_WRITE_BIT | kGL_MAP_PERSISTENT_BIT |
+                                  (explicitFlush ? 0 : kGL_MAP_COHERENT_BIT);
+  const GLbitfield mapFlags = storageFlags | (explicitFlush ? kGL_MAP_FLUSH_EXPLICIT_BIT : 0);
+  for (size_t i = 0; i < g_st.vbos.size(); ++i) {
+    g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
+    g.BufferStorageEXT(kGL_ARRAY_BUFFER, vCap, nullptr, storageFlags);
+    g_st.ringVboPtr[i] = static_cast<uint8_t*>(g.MapBufferRange(kGL_ARRAY_BUFFER, 0, vCap, mapFlags));
+    g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
+    g.BufferStorageEXT(kGL_ELEMENT_ARRAY_BUFFER, iCap, nullptr, storageFlags);
+    g_st.ringIboPtr[i] = static_cast<uint8_t*>(g.MapBufferRange(kGL_ELEMENT_ARRAY_BUFFER, 0, iCap, mapFlags));
+  }
+  if (std::find(g_st.ringVboPtr.begin(), g_st.ringVboPtr.end(), nullptr) != g_st.ringVboPtr.end() ||
+      std::find(g_st.ringIboPtr.begin(), g_st.ringIboPtr.end(), nullptr) != g_st.ringIboPtr.end()) {
+    for (size_t i = 0; i < g_st.vbos.size(); ++i) {
+      g.BindBuffer(kGL_ARRAY_BUFFER, g_st.vbos[i]);
+      if (g_st.ringVboPtr[i]) g.UnmapBuffer(kGL_ARRAY_BUFFER);
+      g.BindBuffer(kGL_ELEMENT_ARRAY_BUFFER, g_st.ibos[i]);
+      if (g_st.ringIboPtr[i]) g.UnmapBuffer(kGL_ELEMENT_ARRAY_BUFFER);
+    }
+    g.DeleteBuffers(3, g_st.vbos.data()); g.DeleteBuffers(3, g_st.ibos.data());
+    g.GenBuffers(3, g_st.vbos.data()); g.GenBuffers(3, g_st.ibos.data());
+    g_st.ringVboPtr.fill(nullptr); g_st.ringIboPtr.fill(nullptr);
+    g_st.ringPersistent = false;
+  }
+  g_st.ringVboCapacity.fill(vCap); g_st.ringIboCapacity.fill(iCap);
+  g_st.vboCapacity = vCap; g_st.iboCapacity = iCap;
+  g_st.boundIbo = ~GLuint(0);
+  Log.info("Direct GX threaded rings grown to {} / {} bytes (persistent={})", vCap, iCap, g_st.ringPersistent ? 1 : 0);
+}
+
 static void worker_thread_main() noexcept {
   const bool ok = init_gl_resources(g_st.window);
   if (!ok) destroy_gl_resources();
@@ -2578,8 +2631,9 @@ static void worker_thread_main() noexcept {
       g_st.submitQueue.pop_front();
     }
     if (idx == -1) break;
-    if (idx == -2) {
-      if (g_st.gl.Finish) g_st.gl.Finish();
+    if (idx == -2 || idx == -3) {
+      if (idx == -3) grow_threaded_rings();
+      else if (g_st.gl.Finish) g_st.gl.Finish();
       std::lock_guard<std::mutex> lock(g_st.queueMtx);
       g_st.gpuSyncDone = true;
       g_st.queueCv.notify_all();
@@ -2921,7 +2975,7 @@ static void reset_direct_state() noexcept {
   RESET(efbClearedThisFrame); RESET(vao); RESET(palVao); RESET(palProg); RESET(palSrc); RESET(palLut);
   RESET(palIsC4); RESET(palMaxIdx); RESET(boundIbo); RESET(vbos); RESET(ibos); RESET(stagingVbo);
   RESET(stagingIbo); RESET(curFrameUsedStaging); RESET(ringFences);
-  RESET(ringVboPtr); RESET(ringIboPtr); RESET(persistent); RESET(frameReady); RESET(ringUnsafe);
+  RESET(ringVboPtr); RESET(ringIboPtr); RESET(persistent); RESET(ringPersistent); RESET(growVboNeed); RESET(growIboNeed); RESET(frameReady); RESET(ringUnsafe);
   RESET(ringVboCapacity); RESET(ringIboCapacity); RESET(ringIdx); RESET(whiteTex); RESET(vboCapacity);
   RESET(iboCapacity); RESET(vboOffset); RESET(iboOffset); RESET(boundTex); RESET(activeTexUnit);
   RESET(boundFbo); RESET(curColorMask); RESET(curDepthTest); RESET(curDepthFunc); RESET(curDepthMask);
@@ -2997,6 +3051,16 @@ void begin_frame() noexcept {
     }
     const int idx = g_st.prodFrameIdx;
     wait_slot_free(idx);
+    if (g_st.ringPersistent &&
+        ((g_st.growVboNeed > g_st.ringVboCapacity[0] && g_st.ringVboCapacity[0] < 64u * 1024u * 1024u) ||
+         (g_st.growIboNeed > g_st.ringIboCapacity[0] && g_st.ringIboCapacity[0] < 16u * 1024u * 1024u))) {
+      std::unique_lock<std::mutex> lock(g_st.queueMtx);
+      g_st.gpuSyncDone = false;
+      g_st.submitQueue.push_back(-3);
+      g_st.queueCv.notify_all();
+      g_st.queueCv.wait(lock, [] { return g_st.gpuSyncDone; });
+    }
+    g_st.growVboNeed = g_st.growIboNeed = 0;
     if (g_st.pendingClearDlCache) {
       wait_gpu_idle();
       g_st.dlCache.clear();
@@ -3018,7 +3082,7 @@ void begin_frame() noexcept {
     slot.stagingVbo.clear();
     slot.stagingIbo.clear();
     slot.ringIdx = g_st.prodRingIdx;
-    slot.usedStaging = !g_st.persistent;
+    slot.usedStaging = !g_st.ringPersistent;
     slot.prodGameMs = prodGameMs;
     slot.prodWaitMs = prodWaitMs;
     slot.prodUnpMs = 0.0;
@@ -3129,8 +3193,12 @@ void end_frame() noexcept {
     if (!g_st.prodFrameActive) return;
     flush_batch();
     auto& slot = g_st.frameSlots[g_st.prodFrameIdx];
-    slot.vboUsed = std::min(g_st.vboOffset, g_st.ringVboCapacity[slot.ringIdx]);
-    slot.iboUsed = std::min(g_st.iboOffset, g_st.ringIboCapacity[slot.ringIdx]);
+    slot.vboUsed = g_st.vboOffset;
+    slot.iboUsed = g_st.iboOffset;
+    if (slot.usedStaging && g_st.ringPersistent) {
+      g_st.growVboNeed = slot.vboUsed + slot.stagingVbo.size();
+      g_st.growIboNeed = slot.iboUsed + slot.stagingIbo.size();
+    }
     if (g_st.staticDlVboPos > slot.staticDlVboFlushStart)
       slot.staticDlVboFlushLen = g_st.staticDlVboPos - slot.staticDlVboFlushStart;
     if (g_st.staticDlIboPos > slot.staticDlIboFlushStart)
@@ -3555,6 +3623,7 @@ void flush_batch() noexcept {
       CmdDrawPayload d{};
       d.prim = GX_TRIANGLES; d.fmt = g_st.batchFmt; d.vtxCount = g_st.batchVtxCount;
       d.drawIndexCount = static_cast<uint32_t>(idxCount); d.drawArrays = 0; d.isStaticDl = 0;
+      d.staging = static_cast<uint8_t>(slot.usedStaging);
       d.vOff = vOff; d.iOff = iOff; d.outStride = g_st.batchOutStride;
       d.outputCount = g_st.batchOutputCount;
       std::memcpy(d.attrs, g_st.batchOutputAttrs.data(), d.outputCount * sizeof(OutputAttr));
@@ -4075,17 +4144,17 @@ static bool exec_prepare_draw_state(GXVtxFmt fmt, uint8_t dirty,
 }
 
 static void exec_draw_gl(GXPrimitive prim, GXVtxFmt fmt, uint32_t vtxCount, uint32_t drawIndexCount,
-                         bool drawArrays, bool isStaticDl, size_t vOff, size_t iOff, size_t outStride,
+                         bool drawArrays, bool isStaticDl, bool staging, size_t vOff, size_t iOff, size_t outStride,
                          const OutputAttr* drawAttrs, int drawAttrCount, uint8_t dirty, uint32_t ringSlot) noexcept {
   auto& g = g_st.gl;
   (void)fmt; (void)dirty;
-  const GLuint frameVbo = (g_st.curFrameUsedStaging && g_st.persistent) ? g_st.stagingVbo : g_st.vbos[ringSlot];
+  const GLuint frameVbo = (staging && g_st.ringPersistent) ? g_st.stagingVbo : g_st.vbos[ringSlot];
   const GLuint drawVbo = isStaticDl ? g_st.staticDlVbo : frameVbo;
   const size_t drawVOff = vOff;
   const bool separateFormat = g.VertexAttribFormat && g.VertexAttribBinding && g.BindVertexBuffer;
   const bool formatChanged = g_st.lastOutputCount != drawAttrCount ||
       std::memcmp(g_st.lastOutputAttrs.data(), drawAttrs, drawAttrCount * sizeof(OutputAttr)) != 0;
-  if (!separateFormat && isStaticDl) g.BindBuffer(kGL_ARRAY_BUFFER, drawVbo);
+  if (!separateFormat && (g_st.threaded || isStaticDl)) g.BindBuffer(kGL_ARRAY_BUFFER, drawVbo);
   if (!separateFormat || formatChanged) {
     for (int loc = 0; loc < drawAttrCount; ++loc) {
       const auto& a = drawAttrs[loc];
@@ -4117,7 +4186,7 @@ static void exec_draw_gl(GXPrimitive prim, GXVtxFmt fmt, uint32_t vtxCount, uint
                           drawArrays && prim == GX_TRIANGLESTRIP ? 0x0005 :
                           drawArrays && prim == GX_TRIANGLEFAN ? 0x0006 : kGL_TRIANGLES;
     if (drawArrays) g.DrawArrays(glMode, 0, vtxCount);
-    else { bind_ibo((g_st.curFrameUsedStaging && g_st.persistent) ? g_st.stagingIbo : g_st.ibos[ringSlot]); g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
+    else { bind_ibo((staging && g_st.ringPersistent) ? g_st.stagingIbo : g_st.ibos[ringSlot]); g.DrawElements(glMode, static_cast<GLsizei>(drawIndexCount), kGL_UNSIGNED_SHORT,
                         reinterpret_cast<const void*>(iOff)); }
   }
 }
@@ -4285,9 +4354,12 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
   }
   if (g_st.threaded && !isTriPrim) {
     const auto& frameSlot = g_st.frameSlots[g_st.prodFrameIdx];
-    if (!frameSlot.usedStaging && g_st.persistent && g_st.ringVboPtr[frameSlot.ringIdx] &&
+    if (!frameSlot.usedStaging && g_st.ringPersistent && g_st.ringVboPtr[frameSlot.ringIdx] &&
+        g_st.ringIboPtr[frameSlot.ringIdx] &&
         g_st.vboOffset <= g_st.ringVboCapacity[frameSlot.ringIdx] &&
-        vBytes <= g_st.ringVboCapacity[frameSlot.ringIdx] - g_st.vboOffset)
+        ((vBytes + 15u) & ~size_t(15u)) <= g_st.ringVboCapacity[frameSlot.ringIdx] - g_st.vboOffset &&
+        g_st.iboOffset <= g_st.ringIboCapacity[frameSlot.ringIdx] &&
+        ((iBytes + 15u) & ~size_t(15u)) <= g_st.ringIboCapacity[frameSlot.ringIdx] - g_st.iboOffset)
       directVboDst = g_st.ringVboPtr[frameSlot.ringIdx] + g_st.vboOffset;
   }
   if (!directVboDst) g_st.scratchVtx.resize(vBytes);
@@ -4471,6 +4543,7 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
     } else if (!prod_write_stream(frameSlot, g_st.scratchVtx.data(), vBytes,
                                   drawArrays ? nullptr : g_st.scratchIdx.data(), drawArrays ? 0 : iBytes,
                                   d.vOff, d.iOff)) return;
+    d.staging = static_cast<uint8_t>(!staticDl && frameSlot.usedStaging);
     cmd_write(frameSlot, CmdOp::Draw); cmd_write(frameSlot, d);
     if (doLog) frameSlot.prodUnpMs +=
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawT0).count();
@@ -4499,7 +4572,7 @@ static void draw_prim_core(GXPrimitive prim, GXVtxFmt fmt, uint16_t vtxCount, co
   const OutputAttr* drawAttrs = staticDl ? staticDl->outputAttrs.data() : outputAttrs.data();
   const int drawAttrCount = staticDl ? staticDl->outputCount : outputCount;
   exec_draw_gl(prim, fmt, vtxCount, static_cast<uint32_t>(drawIndexCount), drawArrays, staticDl != nullptr,
-               staticDl ? staticDl->vboOff : vOff, staticDl ? staticDl->iboOff : iOff, outStride,
+               false, staticDl ? staticDl->vboOff : vOff, staticDl ? staticDl->iboOff : iOff, outStride,
                drawAttrs, drawAttrCount, dirty, slot);
   if (!staticDl) {
     g_st.vboOffset = vOff + ((vBytes + 15u) & ~size_t(15u));
@@ -4598,6 +4671,8 @@ bool try_draw_display_list(const void* data, uint32_t nbytes) noexcept {
     draw_prim_core(GX_TRIANGLES, fmt, 0, nullptr, 0, nullptr, 0, &it->second);
     return true;
   }
+
+  if (g_st.threaded && (g_st.pendingClearDlCache || !g_st.staticDlVboPtr || !g_st.staticDlIboPtr)) return false;
 
   // Build layout & validate that the entire DL consists solely of triangle-family draws with the same fmt (+ 0x00 NOPs).
   const auto hasAttr = [&](GXAttr a) { return g_gxState.vtxDesc[a] != GX_NONE; };
